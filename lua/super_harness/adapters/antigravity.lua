@@ -19,30 +19,33 @@ local M = {
 ---@param text string
 ---@return string|nil
 function M.status_detector(text)
-  local lower = (text or ""):lower()
-  local has_nav_hint = lower:find("enter to select", 1, true) ~= nil
-    or lower:find("enter to submit", 1, true) ~= nil
-    or lower:find("enter to confirm", 1, true) ~= nil
-    or lower:find("enter to continue", 1, true) ~= nil
-    or lower:find("space to toggle", 1, true) ~= nil
-    or lower:find("space to select", 1, true) ~= nil
-    or lower:find("esc to cancel", 1, true) ~= nil
-    or lower:find("esc to dismiss", 1, true) ~= nil
-    or lower:find("esc to skip", 1, true) ~= nil
-    or (
-      (lower:find("↑", 1, true) or lower:find("↓", 1, true) or lower:find("j/k", 1, true))
-      and (
-        lower:find("enter", 1, true)
-        or lower:find("select", 1, true)
-        or lower:find("navigate", 1, true)
-        or lower:find("submit", 1, true)
-        or lower:find("cancel", 1, true)
+  local raw = tostring(text or "")
+  local lower = raw:lower()
+
+  -- Line-level check for real interactive selector navigation hints.
+  -- Avoid matching `Esc to cancel` alone (shown while thinking/running) or
+  -- unrelated ↑/↓ token counters paired with words on different lines.
+  local has_nav_hint = false
+  for _, line in ipairs(vim.split(lower, "\n", { plain = true })) do
+    if
+      line:find("enter to select", 1, true)
+      or line:find("enter to submit", 1, true)
+      or line:find("enter to confirm", 1, true)
+      or line:find("space to toggle", 1, true)
+      or line:find("space to select", 1, true)
+      or (
+        (line:find("↑/↓", 1, true) or line:find("j/k", 1, true))
+        and (line:find("navigate", 1, true) or line:find("select", 1, true) or line:find("submit", 1, true))
       )
-    )
+    then
+      has_nav_hint = true
+      break
+    end
+  end
 
   local has_explicit_confirm = lower:find("%[y/n%]") ~= nil
     or lower:find("%(y/n%)") ~= nil
-    or lower:find("press enter to", 1, true) ~= nil
+    or lower:find("press enter to continue", 1, true) ~= nil
     or lower:find("press any key", 1, true) ~= nil
     or (lower:find("always allow", 1, true) ~= nil and (lower:find("deny", 1, true) ~= nil or lower:find("allow once", 1, true) ~= nil))
     or (lower:find("allow once", 1, true) ~= nil and lower:find("deny", 1, true) ~= nil)
@@ -55,12 +58,7 @@ function M.status_detector(text)
       or lower:find("select an option", 1, true) ~= nil
       or lower:find("choose an option", 1, true) ~= nil
     )
-    and (
-      has_nav_hint
-      or lower:find("❯", 1, true) ~= nil
-      or lower:find("%[ %]") ~= nil
-      or lower:find("1%.") ~= nil
-    )
+    and (has_nav_hint or lower:find("%[ %]", 1, true) ~= nil)
 
   if has_nav_hint or has_explicit_confirm or has_question_ui then
     return "awaiting_input"

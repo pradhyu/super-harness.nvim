@@ -50,9 +50,10 @@ function M.collect_file(bufnr, opts)
   local buf = resolve_buf(bufnr)
   local path = vim.api.nvim_buf_get_name(buf)
   local ft = vim.bo[buf].filetype or ""
+  local include_filepath = config.options.context.include_filepath ~= false
   local ref_only = opts.ref_only
   if ref_only == nil then
-    ref_only = config.options.context.ref_only_for_files and path ~= ""
+    ref_only = include_filepath and config.options.context.ref_only_for_files and path ~= ""
   end
 
   local rel = path ~= "" and git.rel_path(path) or ("[Buffer #" .. buf .. "]")
@@ -75,7 +76,9 @@ function M.collect_file(bufnr, opts)
   if total > max_lines then
     content = content .. string.format("\n... (%d more lines truncated)", total - max_lines)
   end
-  local text = string.format("File `%s`:\n```%s\n%s\n```", rel, ft, content)
+  local text = include_filepath
+      and string.format("File `%s`:\n```%s\n%s\n```", rel, ft, content)
+    or string.format("```%s\n%s\n```", ft, content)
   return {
     key = "file:" .. rel,
     kind = "file",
@@ -117,17 +120,21 @@ function M.collect_selection(bufnr, start_line, end_line)
   end_line = math.max(start_line, math.min(end_line, total))
   local lines = vim.api.nvim_buf_get_lines(buf, start_line - 1, end_line, false)
   local path = vim.api.nvim_buf_get_name(buf)
-  local rel = path ~= "" and git.rel_path(path) or ("[Buffer #" .. buf .. "]")
+  local has_file = path ~= ""
+  local rel = has_file and git.rel_path(path) or ("[Buffer #" .. buf .. "]")
   local ft = vim.bo[buf].filetype or ""
   local content = format_lines(lines, start_line)
+  local line_count = math.max(1, end_line - start_line + 1)
 
   return {
     key = string.format("sel:%s:%d-%d", rel, start_line, end_line),
     kind = "selection",
     label = string.format("Selection: %s:L%d-L%d", rel, start_line, end_line),
     rel_path = rel,
+    has_file = has_file,
     start_line = start_line,
     end_line = end_line,
+    line_count = line_count,
     filetype = ft,
     content = content,
     tokens = log.estimate_tokens(content) + 12,
@@ -164,6 +171,36 @@ end
 
 function M.collect_git_diff(opts)
   return git.collect_diff(opts)
+end
+
+--- Collect files changed during the current/recent prompt turn
+---@param opts? { cwd?: string }
+---@return table|nil
+function M.collect_prompt_changes(opts)
+  opts = opts or {}
+  local ok_rev, review = pcall(require, "super_harness.review")
+  if not ok_rev then
+    return nil
+  end
+  local turn = review.get_active_prompt_turn()
+  local files = turn and review.refresh_prompt_changes(opts.cwd or turn.cwd) or review.get_changed_files(opts.cwd)
+  if not files or #files == 0 then
+    return nil
+  end
+  local lines = {}
+  local header = turn and string.format("Files changed in Prompt #%d:", turn.id) or "Changed Files:"
+  table.insert(lines, header)
+  for _, f in ipairs(files) do
+    table.insert(lines, string.format("- [%s] %s (+%d -%d)", f.status or "M", f.rel_path, f.added or 0, f.deleted or 0))
+  end
+  local text = table.concat(lines, "\n")
+  return {
+    key = "changes:" .. (turn and tostring(turn.id) or "workspace"),
+    kind = "changes",
+    label = string.format("Prompt Changes (%d files)", #files),
+    text = text,
+    tokens = log.estimate_tokens(text),
+  }
 end
 
 --- Collect all open listed file buffers
@@ -311,6 +348,7 @@ M.builtin_prompts = {
 
 M.history = {}
 M._history_loaded = false
+M._history_seq = 0
 
 function M.all_prompts()
   local map = vim.deepcopy(M.builtin_prompts)
@@ -356,6 +394,7 @@ function M.render_template(template_str, opts)
     git_diff_or_file = function() return fmt(M.collect_git_diff({ staged = false }) or M.collect_file(bufnr)) end,
     quickfix = function() return fmt(M.collect_quickfix()) end,
     buffers = function() return fmt(M.collect_buffers()) end,
+    prompt_changes = function() return fmt(M.collect_prompt_changes()) end,
     tray = function() return #M.tray > 0 and M.tray_format(adapter) or "" end,
   }
   local rendered = template_str:gsub("{([%w_]+)}", function(k)
@@ -367,6 +406,13 @@ end
 function M.load_history()
   local data = log.read_json(config.options.prompts.history_file)
   M.history = type(data) == "table" and data or {}
+  local max_seq = 0
+  for _, rec in pairs(M.history) do
+    if type(rec) == "table" and type(rec.seq) == "number" and rec.seq > max_seq then
+      max_seq = rec.seq
+    end
+  end
+  M._history_seq = max_seq
   M._history_loaded = true
 end
 
@@ -384,11 +430,13 @@ function M.record_history(prompt, adapter_name)
   if cleaned == "" then
     return
   end
+  M._history_seq = (M._history_seq or 0) + 1
   local key = cleaned:sub(1, 200)
   local existing = M.history[key]
   if existing then
     existing.count = (existing.count or 0) + 1
     existing.last_used = os.time()
+    existing.seq = M._history_seq
     existing.harness = adapter_name or existing.harness or ""
     existing.prompt = cleaned
   else
@@ -396,13 +444,17 @@ function M.record_history(prompt, adapter_name)
       prompt = cleaned,
       count = 1,
       last_used = os.time(),
+      seq = M._history_seq,
       harness = adapter_name or "",
     }
   end
   log.write_json(config.options.prompts.history_file, M.history)
 end
 
-function M.get_history()
+---@param opts? { sort?: "frecency"|"recent" }
+---@return table[]
+function M.get_history(opts)
+  opts = opts or {}
   if not M._history_loaded then
     M.load_history()
   end
@@ -413,9 +465,23 @@ function M.get_history()
     entry.score = M.frecency_score(rec, now)
     table.insert(list, entry)
   end
-  table.sort(list, function(a, b)
-    return a.score > b.score
-  end)
+  if opts.sort == "recent" then
+    table.sort(list, function(a, b)
+      local ta, tb = a.last_used or 0, b.last_used or 0
+      if ta ~= tb then
+        return ta > tb
+      end
+      local sa, sb = a.seq or 0, b.seq or 0
+      if sa ~= sb then
+        return sa > sb
+      end
+      return (a.score or 0) > (b.score or 0)
+    end)
+  else
+    table.sort(list, function(a, b)
+      return a.score > b.score
+    end)
+  end
   return list
 end
 

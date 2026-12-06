@@ -203,6 +203,45 @@ assert_eq(parsed_unnumbered.initial_idx, 1, "cursor starts on Allow once")
 -- Auto-open refuses to open on non-interactive prose
 assert_eq(approval.open(nil, { text = "1. Not a prompt\n2. Just prose", auto = true }), nil, "auto-open skips non-interactive prose")
 
+-- Thinking / running agy screen with `Esc to cancel`, token arrows `↑/↓`, and normal `❯` input box must NOT trigger awaiting_input or scrape status bar as options
+local agy_thinking_screen = table.concat({
+  "Thinking... (Esc to cancel)",
+  "Editing lua/super_harness/ui/input.lua",
+  "────────────────────────────────────────",
+  "❯ ",
+  "gemini-4  ↑1.2k ↓500 tokens  ctrl+c cancel  42%",
+}, "\n")
+assert_eq(agy_adapter.status_detector(agy_thinking_screen), "executing", "thinking/running screen with Esc to cancel is NOT awaiting_input")
+local parsed_thinking = approval.parse_prompt(agy_thinking_screen)
+assert_true(not parsed_thinking.is_interactive, "thinking screen with ❯ and status bar is NOT interactive")
+
+-- Idle agy screen with normal `❯` prompt and footer lines below must NOT be scraped as options
+local agy_idle_screen = table.concat({
+  "Done! All tests pass.",
+  "",
+  "❯ ",
+  "gemini-4 · ~/repo · ↑/↓ history",
+  "Enter to send · Esc to cancel",
+}, "\n")
+assert_eq(agy_adapter.status_detector(agy_idle_screen), nil, "idle agy input bar is NOT awaiting_input")
+local parsed_idle = approval.parse_prompt(agy_idle_screen)
+assert_true(not parsed_idle.is_interactive, "idle agy input bar is NOT interactive")
+
+-- Real interactive agy menu with status bar lines BELOW the nav hint must parse ONLY the real menu options
+local agy_menu_with_footer = table.concat({
+  "Run `git push` outside sandbox?",
+  "  ❯ Allow once",
+  "    Always allow `git push`",
+  "    Deny",
+  "  ↑/↓ navigate · Enter to select · Esc to cancel",
+  "────────────────────────────────────────",
+  "gemini-4  ↑1.2k ↓500 tokens  42%",
+}, "\n")
+local parsed_menu_footer = approval.parse_prompt(agy_menu_with_footer)
+assert_true(parsed_menu_footer.is_interactive, "real menu with footer below nav hint is interactive")
+assert_eq(#parsed_menu_footer.options, 3, "only real options above nav hint are parsed (footer ignored)")
+assert_eq(parsed_menu_footer.options[3].label, "Deny", "last option is Deny, not status bar")
+
 -- Rendered-screen TUI attention detection opens Neovim-style approval popup & auto-closes when cleared
 local tui_buf = vim.api.nvim_create_buf(false, true)
 vim.api.nvim_buf_set_lines(tui_buf, 0, -1, false, {
@@ -238,14 +277,97 @@ assert_eq(nvim_term._check_rendered_screen(tui_sess), nil, "clears awaiting_inpu
 assert_eq(tui_sess.state, "thinking", "recovers state so future prompts can notify again")
 assert_eq(tui_sess._last_prompt_sig, nil, "cleared prompt signature once prompt left screen")
 assert_true(not approval.is_open(), "auto-closed Neovim approval popup when prompt left screen")
+
+-- Do NOT auto-open approval popup while the session buffer is visible in the current tabpage
+-- (even if unfocused in another split or when Neovim itself is unfocused)
+vim.api.nvim_buf_set_lines(tui_buf, 0, -1, false, {
+  "Visible buffer prompt test:",
+  "  ❯ 1. Allow once",
+  "    2. Deny",
+  "  ↑/↓ navigate · Enter to select · Esc to cancel",
+})
+local other_win = vim.api.nvim_get_current_win()
+vim.cmd("vsplit")
+local visible_win = vim.api.nvim_get_current_win()
+vim.api.nvim_win_set_buf(visible_win, tui_buf)
+tui_sess.winid = visible_win
+tui_sess.state = "thinking"
+tui_sess._last_notify = {}
+vim.api.nvim_set_current_win(other_win) -- visible, but unfocused
+assert_true(window.is_buf_visible(tui_sess), "tui_buf is visible in current tabpage")
+assert_eq(nvim_term._check_rendered_screen(tui_sess), "awaiting_input", "detects awaiting_input on visible buffer")
+assert_true(not approval.is_open(), "does NOT auto-open popup when session buffer is visible in current tabpage")
+-- Closing the split makes the buffer hidden -> auto-open works again
+vim.api.nvim_win_close(visible_win, true)
+tui_sess.winid = nil
+tui_sess.state = "thinking"
+tui_sess._last_notify = {}
+assert_true(not window.is_buf_visible(tui_sess), "tui_buf is no longer visible")
+assert_eq(nvim_term._check_rendered_screen(tui_sess), "awaiting_input", "detects awaiting_input on hidden buffer")
+assert_true(approval.is_open(), "auto-opens popup once session buffer is not visible")
+approval.close()
 pcall(vim.api.nvim_buf_delete, tui_buf, { force = true })
 
 sh.config.options.notifications.enabled = false
 
--- Composer @-token expansion, HUD, Review Drawer, Health
+-- Composer @-token expansion, Vim prompt commands, pending selection auto-attach, HUD, Review Drawer, Health
 vim.cmd("edit " .. vim.fn.fnameescape(tmp))
-local exp = input.expand_tokens("Fix @file and keep @mention", { adapter = adapters.get("claude"), bufnr = 0 })
+local code_buf = vim.api.nvim_get_current_buf()
+vim.api.nvim_buf_set_lines(code_buf, 0, -1, false, { "local a = 1", "local b = 2", "return a + b" })
+local exp = input.expand_tokens("Fix @file and keep @mention", { adapter = adapters.get("claude"), bufnr = code_buf })
 assert_true(exp:find("@mention", 1, true) ~= nil, "unknown @mention preserved")
+
+-- Pending visual selection auto-attaches into Neovim Prompt Composer as compact reference
+state.set_pending_selection({ bufnr = code_buf, start_line = 1, end_line = 3 })
+input.open({ layout = "bottom" })
+assert_true(input._win ~= nil and vim.api.nvim_win_is_valid(input._win), "Prompt Composer opened in bottom layout")
+local composer_lines = vim.api.nvim_buf_get_lines(input._buf, 0, -1, false)
+assert_true(composer_lines[1]:find("%[Copied 3 lines from @") ~= nil, "Prompt Composer auto-populated compact selection ref")
+assert_eq(state.consume_pending_selection(5000), nil, "pending selection consumed once")
+-- :Clear buffer-local Ex command clears prompt text quickly
+vim.cmd("Clear")
+local cleared_lines = vim.api.nvim_buf_get_lines(input._buf, 0, -1, false)
+assert_eq(cleared_lines[1], "", ":Clear emptied Prompt Composer buffer")
+
+-- <C-r> / :History recalls previous prompt into Prompt Composer for editing
+assert_eq(sh.config.options.ui.prompt_composer.history_key, "<C-r>", "default composer history_key is <C-r>")
+local has_cr_n, has_cr_i, has_esc_n = false, false, false
+for _, m in ipairs(vim.api.nvim_buf_get_keymap(input._buf, "n")) do
+  if m.lhs and m.lhs:lower() == "<c-r>" then has_cr_n = true end
+  if m.lhs and m.lhs:lower() == "<esc>" then has_esc_n = true end
+end
+for _, m in ipairs(vim.api.nvim_buf_get_keymap(input._buf, "i")) do
+  if m.lhs and m.lhs:lower() == "<c-r>" then has_cr_i = true end
+end
+assert_true(has_cr_n and has_cr_i, "<C-r> history keymap bound in both Normal and Insert modes in Prompt Composer")
+assert_true(has_esc_n, "<Esc> close keymap bound in Normal mode in Prompt Composer")
+
+local context_mod = require("super_harness.context")
+local picker_mod = require("super_harness.ui.picker")
+context_mod.record_history("Earlier prompt", "antigravity")
+context_mod.record_history("Previous multi-line prompt\nwith second line to edit", "antigravity")
+local orig_picker_select = picker_mod.select
+local captured_pick = nil
+picker_mod.select = function(popts)
+  captured_pick = popts
+  popts.on_select(popts.items[1])
+end
+vim.cmd("History")
+picker_mod.select = orig_picker_select
+assert_true(captured_pick ~= nil and #captured_pick.items >= 2, ":History opened picker with previous prompts")
+assert_eq(captured_pick.items[1].prompt, "Previous multi-line prompt\nwith second line to edit", ":History orders most recent prompt first")
+assert_true(type(captured_pick.preview_item) == "function", ":History provides preview_item for Telescope/Snacks previewer")
+local recalled_lines = vim.api.nvim_buf_get_lines(input._buf, 0, -1, false)
+assert_eq(recalled_lines[1], "Previous multi-line prompt", ":History loaded line 1 into Prompt Composer")
+assert_eq(recalled_lines[2], "with second line to edit", ":History loaded line 2 into Prompt Composer")
+
+vim.cmd("Close")
+assert_eq(input._win, nil, ":Close closed Prompt Composer")
+
+-- Toggle opt-in Neovim prompt mode
+assert_eq(sh.toggle_prompt_mode(true), true, "enabled nvim_prompt mode")
+input.close()
+assert_eq(sh.toggle_prompt_mode(false), false, "disabled nvim_prompt mode")
 
 hud.open("sessions")
 assert_true(hud._win ~= nil and vim.api.nvim_win_is_valid(hud._win), "HUD opened")
@@ -328,6 +450,34 @@ vim.fn.delete(tmp_jsonl)
 assert_true(pcall(health.check), "health.check passes")
 assert_eq(vim.fn.exists(":SuperHarness"), 2, ":SuperHarness command exists")
 assert_eq(vim.fn.exists(":SuperHarnessReload"), 2, ":SuperHarnessReload command exists")
+
+-- Configurable quick_edit terminal keymap + floating wait editor ($EDITOR bridge)
+local orig_qe = sh.config.options.keymaps.quick_edit
+assert_eq(orig_qe, "<M-x>", "default quick_edit keymap is <M-x>")
+local qe_sess = backends.spawn("mock_cli", { layout = "float", name = "qe_test" })
+assert_true(qe_sess ~= nil and vim.api.nvim_buf_is_valid(qe_sess.bufnr), "spawned qe_test")
+local tmaps = vim.api.nvim_buf_get_keymap(qe_sess.bufnr, "t")
+local has_qe_map = false
+for _, m in ipairs(tmaps) do
+  if m.lhs and m.lhs:lower() == "<m-x>" then
+    has_qe_map = true
+    break
+  end
+end
+assert_true(has_qe_map, "quick_edit keymap <M-x> bound in harness terminal buffer")
+
+local edit_tmp = vim.fn.tempname() .. ".md"
+vim.fn.writefile({ "initial prompt text" }, edit_tmp)
+local opened = sh.cli.api.open_file(edit_tmp, { wait = true })
+assert_true(opened ~= nil and vim.api.nvim_buf_is_valid(opened.bufnr), "open_file wait opened buffer")
+local opened_cfg = vim.api.nvim_win_get_config(opened.win_id)
+assert_eq(opened_cfg.relative, "editor", "open_file wait from terminal opens in floating window")
+assert_eq(vim.bo[opened.bufnr].bufhidden, "wipe", "wait buffer sets bufhidden=wipe so :wq unblocks wait")
+vim.api.nvim_win_close(opened.win_id, true)
+assert_true(not vim.api.nvim_buf_is_valid(opened.bufnr), "closing wait window wipes buffer and unblocks waiter")
+vim.fn.delete(edit_tmp)
+backends.kill(qe_sess.id)
+sh.config.options.keymaps.quick_edit = orig_qe
 
 -- Hot-reload test
 local reloaded = sh.reload()

@@ -85,6 +85,14 @@ function M.show(id, layout)
     sess.winid = window.open(sess.bufnr, target_layout, title)
   end
 
+  if config.options.ui.nvim_prompt and sess.state ~= "exited" then
+    local ok_in, input_ui = pcall(require, "super_harness.ui.input")
+    if ok_in and input_ui.open then
+      input_ui.open()
+      return true
+    end
+  end
+
   if config.options.ui.auto_insert and sess.state ~= "exited" then
     vim.cmd("startinsert")
   end
@@ -173,9 +181,17 @@ function M.send(text, opts)
     return false, "Empty payload"
   end
 
-  -- Buffer Sync Shield: pre-prompt auto-flush & review baseline
+  if opts.submit == false and not final_text:find("\n", 1, true) and not final_text:match("%s$") then
+    final_text = final_text .. " "
+  end
+
+  -- Buffer Sync Shield: pre-prompt auto-flush & per-prompt change baseline
   sync.flush_modified()
-  review.mark_baseline(sess.cwd)
+  if opts.submit ~= false and config.options.context.track_prompt_changes ~= false then
+    review.begin_prompt_turn(sess, final_text)
+  else
+    review.mark_baseline(sess.cwd)
+  end
 
   local backend = get_backend(sess.backend)
   local ok, err = backend.send(sess, final_text, { submit = opts.submit })
@@ -183,13 +199,21 @@ function M.send(text, opts)
     return false, err
   end
 
-  sess.last_prompt = log.truncate(final_text:gsub("\n", " "), 120)
-  local ok_tr, transcript = pcall(require, "super_harness.ui.transcript")
-  if ok_tr and transcript.record_question then
-    transcript.record_question(sess, final_text)
-  end
-  if opts.record_history ~= false then
-    context.record_history(final_text, sess.adapter.name)
+  if opts.submit ~= false then
+    sess.last_prompt = log.truncate(final_text:gsub("\n", " "), 120)
+    local ok_tr, transcript = pcall(require, "super_harness.ui.transcript")
+    if ok_tr and transcript.record_question then
+      transcript.record_question(sess, final_text)
+    end
+    if opts.record_history ~= false then
+      context.record_history(final_text, sess.adapter.name)
+    end
+    local ok_cs, changes_sidebar = pcall(require, "super_harness.ui.changes_sidebar")
+    if ok_cs and changes_sidebar.sync_update then
+      vim.schedule(function()
+        changes_sidebar.sync_update(sess.cwd)
+      end)
+    end
   end
 
   if opts.focus then

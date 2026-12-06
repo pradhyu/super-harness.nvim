@@ -47,13 +47,21 @@ function M.env_for_session(meta)
       env.SUPER_HARNESS_SOCKET = sock
     end
   end
-  if config.options.rpc.prepend_cli_to_path then
-    local bin_dir = M.get_bin_dir()
-    if bin_dir then
-      local cur_path = vim.env.PATH or ""
-      if not cur_path:find(bin_dir, 1, true) then
-        env.PATH = bin_dir .. (cur_path ~= "" and (":" .. cur_path) or "")
-      end
+  local bin_dir = M.get_bin_dir()
+  if config.options.rpc.prepend_cli_to_path and bin_dir then
+    local cur_path = vim.env.PATH or ""
+    if not cur_path:find(bin_dir, 1, true) then
+      env.PATH = bin_dir .. (cur_path ~= "" and (":" .. cur_path) or "")
+    end
+  end
+  if config.options.rpc.set_editor_env ~= false and env.NVIM and env.NVIM ~= "" and bin_dir then
+    local editor_bin = bin_dir .. "/nvim-cli-editor"
+    if vim.fn.executable(editor_bin) == 1 then
+      env.EDITOR = editor_bin
+      env.VISUAL = editor_bin
+    elseif vim.fn.executable(bin_dir .. "/nvim-cli") == 1 then
+      env.EDITOR = bin_dir .. "/nvim-cli edit --wait"
+      env.VISUAL = env.EDITOR
     end
   end
   return env
@@ -87,6 +95,13 @@ function M.open_file(path, line, col)
   local win = M.get_code_win()
   if win and vim.api.nvim_win_is_valid(win) then
     vim.api.nvim_set_current_win(win)
+  else
+    -- No code window open (e.g. harness is full-screen): open a left split with winfixbuf disabled
+    vim.cmd("topleft vsplit")
+    local new_win = vim.api.nvim_get_current_win()
+    pcall(function()
+      vim.wo[new_win].winfixbuf = false
+    end)
   end
   vim.cmd("edit " .. vim.fn.fnameescape(path))
   if line and tonumber(line) then
@@ -167,8 +182,13 @@ function M.watch_project(dir)
   if not config.options.sync.fs_watch then
     return false
   end
-  return watcher.watch(dir or git.project_root(), function()
+  local target_dir = dir or git.project_root()
+  return watcher.watch(target_dir, function()
     reloader.check_and_reload()
+    local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
+    if ok_cs and cs.sync_update then
+      cs.sync_update(target_dir)
+    end
   end)
 end
 
@@ -211,12 +231,80 @@ function M.setup()
 
   local group = vim.api.nvim_create_augroup("SuperHarnessSyncShield", { clear = true })
 
+  local function capture_visual_selection(buf, from_marks)
+    if not log.is_code_buffer(buf) then
+      return
+    end
+    local s, e
+    if from_marks then
+      s, e = vim.fn.line("'<"), vim.fn.line("'>")
+    else
+      s, e = vim.fn.line("v"), vim.fn.line(".")
+    end
+    if s and e and s > 0 and e > 0 then
+      state.set_pending_selection({
+        bufnr = buf,
+        start_line = math.min(s, e),
+        end_line = math.max(s, e),
+      })
+    end
+  end
+
+  vim.api.nvim_create_autocmd("ModeChanged", {
+    group = group,
+    pattern = "[vV\22]:*",
+    callback = function()
+      capture_visual_selection(vim.api.nvim_get_current_buf(), true)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinLeave", {
+    group = group,
+    callback = function()
+      local mode = vim.fn.mode()
+      if mode == "v" or mode == "V" or mode == "\22" then
+        capture_visual_selection(vim.api.nvim_get_current_buf(), false)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "InsertEnter", "TextChanged" }, {
+    group = group,
+    callback = function()
+      if log.is_code_buffer(vim.api.nvim_get_current_buf()) then
+        state.clear_pending_selection()
+      end
+    end,
+  })
+
   vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
     group = group,
     callback = function()
       local win = vim.api.nvim_get_current_win()
-      if log.is_code_buffer(vim.api.nvim_win_get_buf(win)) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if log.is_code_buffer(buf) then
         state.last_code_win = win
+      elseif vim.b[buf].super_harness_buf and vim.b[buf].super_harness_id then
+        if config.options.context.auto_send_selection_on_focus ~= false then
+          local timeout = config.options.context.auto_send_selection_timeout_ms or 5000
+          local sel = state.consume_pending_selection(timeout)
+          if sel then
+            local sess_id = vim.b[buf].super_harness_id
+            vim.schedule(function()
+              local ok_sh, sh = pcall(require, "super_harness")
+              if ok_sh and sh.send_context then
+                sh.send_context("selection", {
+                  id = sess_id,
+                  bufnr = sel.bufnr,
+                  start_line = sel.start_line,
+                  end_line = sel.end_line,
+                  focus = false,
+                  submit = false,
+                })
+              end
+            end)
+          end
+        end
       end
     end,
   })
@@ -233,6 +321,22 @@ function M.setup()
     pattern = "SuperHarnessIdle",
     callback = function()
       reloader.check_and_reload()
+      local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
+      if ok_cs and cs.sync_update then
+        cs.sync_update()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function()
+      if log.is_code_buffer(vim.api.nvim_get_current_buf()) then
+        local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
+        if ok_cs and cs.sync_update then
+          cs.sync_update()
+        end
+      end
     end,
   })
 

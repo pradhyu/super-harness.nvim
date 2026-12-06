@@ -43,6 +43,21 @@ M.defaults = {
     },
     winblend = 0,
     auto_insert = true,
+    nvim_prompt = false, -- opt-in: use Neovim editable prompt buffer (full Vim keybindings & :commands)
+    prompt_composer = {
+      layout = "float", -- "float" | "bottom" (docked split below harness)
+      height = 8,
+      submit_in_normal_cr = true, -- press <CR> in Normal mode to send prompt
+      clear_key = "<C-x>", -- quick clear all prompt text (in addition to Vim motions like ggdG / :Clear)
+      history_key = "<C-r>", -- fuzzy-search previous prompts (Telescope/Snacks/select) to recall & edit
+    },
+    changes_sidebar = {
+      enabled = false, -- opt-in: show live side panel of files changed per prompt
+      position = "left", -- "left" | "right"
+      width = 34,
+      auto_open = true, -- automatically open sidebar on prompt changes when enabled = true
+      show_all_turns = true, -- keep previous prompt turns collapsible in sidebar
+    },
     transcript_default_collapsed = false, -- start Q&A transcript turns collapsed for compact overview
     picker = "auto", -- "auto" | "snacks" | "telescope" | "select"
     icons = {
@@ -78,6 +93,7 @@ M.defaults = {
     prompt_history = "<leader>aH",
     broadcast = "<leader>ab",
     review_changes = "<leader>ar",
+    changes_sidebar = "<leader>ag",
     add_comment = "<leader>ac",
     dispatch_comments = "<leader>aC",
     slash_commands = "<leader>a/",
@@ -85,16 +101,22 @@ M.defaults = {
     zoom = "<leader>az",
     kill = "<leader>ax",
     smart_escape = "<M-Esc>",
+    quick_edit = "<M-x>", -- quick-open Neovim Prompt Composer from inside a harness terminal (Terminal & Normal mode)
   },
 
   -- Context formatting options
   context = {
-    include_filepath = true,
+    include_filepath = true, -- include file path/line reference (e.g. @path/to/file.lua:L10-L20) with context snippets
     include_line_numbers = true,
     ref_only_for_files = true,
+    ref_only_for_selection = true, -- send compact summary (e.g. "[Copied 12 lines from @file.lua:L10-L21]") instead of pasting all lines
+    auto_send_selection_on_focus = true, -- automatically attach recent visual selection when switching to a SuperHarness buffer
+    auto_send_selection_timeout_ms = 5000, -- max age (ms) of visual selection to auto-attach on focus
     treesitter_expand = true,
     max_context_lines = 1000,
     bracketed_paste = true,
+    auto_submit = false, -- when sending raw context without a prompt, paste into agent input without pressing Enter
+    track_prompt_changes = true, -- track file changes per prompt when sending prompts/context to agents
     token_budget_warn = 32000,
     clear_tray_on_send = true,
   },
@@ -121,6 +143,7 @@ M.defaults = {
     set_terminal_env = true,
     inject_nvim_socket = true,
     prepend_cli_to_path = true, -- Automatically expose bundled bin/nvim-cli inside every spawned harness PTY
+    set_editor_env = true, -- Set EDITOR/VISUAL to bundled nvim-cli-editor so CLI external-editor shortcuts open in host Neovim
     bin_install_dir = vim.fn.expand("~/.local/bin"),
     write_live_context = true,
   },

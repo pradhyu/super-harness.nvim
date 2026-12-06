@@ -21,6 +21,8 @@ function M.expand_tokens(raw, opts)
   local bufnr = opts.bufnr
   local extra = {}
 
+  local include_filepath = config.options.context.include_filepath ~= false
+
   local token_map = {
     file = function()
       local item = context.collect_file(bufnr)
@@ -29,7 +31,7 @@ function M.expand_tokens(raw, opts)
           return adapters.format_file_ref(adapter, item.rel_path)
         end
         table.insert(extra, item)
-        return item.rel_path or ""
+        return include_filepath and (item.rel_path or "") or ""
       end
       return ""
     end,
@@ -40,8 +42,15 @@ function M.expand_tokens(raw, opts)
     sel = function()
       local item = context.collect_selection(bufnr, opts.start_line, opts.end_line)
       if item then
+        local ref_only_sel = config.options.context.ref_only_for_selection ~= false
+        if ref_only_sel and include_filepath and item.has_file ~= false and item.rel_path and item.rel_path ~= "" then
+          local ref = adapters.format_file_ref(adapter, item.rel_path, item.start_line, item.end_line)
+          local n = item.line_count or math.max(1, (item.end_line or 1) - (item.start_line or 1) + 1)
+          local unit = n == 1 and "line" or "lines"
+          return string.format("[Copied %d %s from %s]", n, unit, ref)
+        end
         table.insert(extra, item)
-        return adapters.format_file_ref(adapter, item.rel_path or "", item.start_line, item.end_line)
+        return include_filepath and adapters.format_file_ref(adapter, item.rel_path or "", item.start_line, item.end_line) or ""
       end
       return ""
     end,
@@ -49,7 +58,7 @@ function M.expand_tokens(raw, opts)
       local item = context.collect_scope(bufnr)
       if item then
         table.insert(extra, item)
-        return adapters.format_file_ref(adapter, item.rel_path or "", item.start_line, item.end_line)
+        return include_filepath and adapters.format_file_ref(adapter, item.rel_path or "", item.start_line, item.end_line) or ""
       end
       return ""
     end,
@@ -101,6 +110,14 @@ function M.expand_tokens(raw, opts)
       end
       return "(empty quickfix)"
     end,
+    changes = function()
+      local item = context.collect_prompt_changes()
+      if item then
+        table.insert(extra, item)
+        return "(prompt file changes attached)"
+      end
+      return "(no prompt file changes)"
+    end,
     tray = function()
       for _, titem in ipairs(context.tray_list()) do
         table.insert(extra, titem)
@@ -119,6 +136,15 @@ function M.expand_tokens(raw, opts)
   return vim.trim(expanded), extra
 end
 
+function M.clear()
+  if M._buf and vim.api.nvim_buf_is_valid(M._buf) then
+    vim.api.nvim_buf_set_lines(M._buf, 0, -1, false, { "" })
+    if M._win and vim.api.nvim_win_is_valid(M._win) then
+      pcall(vim.api.nvim_win_set_cursor, M._win, { 1, 0 })
+    end
+  end
+end
+
 function M.close()
   if M._win and vim.api.nvim_win_is_valid(M._win) then
     pcall(vim.api.nvim_win_close, M._win, true)
@@ -130,11 +156,24 @@ function M.close()
   M._buf = nil
 end
 
---- Open Floating Markdown Prompt Composer
----@param opts? { initial_text?: string, bufnr?: integer, start_line?: integer, end_line?: integer, include_tray?: boolean, broadcast?: boolean }
+--- Open Neovim Prompt Composer (full Vim keybindings, motions, :commands, and quick clear)
+---@param opts? { initial_text?: string, bufnr?: integer, start_line?: integer, end_line?: integer, include_tray?: boolean, broadcast?: boolean, layout?: string }
 function M.open(opts)
   opts = opts or {}
   M.close()
+
+  -- Auto-attach a recent visual selection from a code buffer if none was explicitly provided
+  if not opts.start_line and not opts.end_line and not opts.initial_text then
+    if config.options.context.auto_send_selection_on_focus ~= false then
+      local timeout = config.options.context.auto_send_selection_timeout_ms or 5000
+      local pending = state.consume_pending_selection(timeout)
+      if pending then
+        opts.bufnr = pending.bufnr
+        opts.start_line = pending.start_line
+        opts.end_line = pending.end_line
+      end
+    end
+  end
 
   local source_buf = opts.bufnr or vim.api.nvim_get_current_buf()
   local buf = vim.api.nvim_create_buf(false, true)
@@ -145,39 +184,74 @@ function M.open(opts)
   vim.b[buf].super_harness_buf = true
   M._buf = buf
 
+  local active = state.get_active()
+  local adapter = active and active.adapter or adapters.resolve_default()
+
   local init_lines = { "" }
   if opts.initial_text and opts.initial_text ~= "" then
     init_lines = vim.split(opts.initial_text, "\n", { plain = true })
   elseif opts.start_line and opts.end_line then
-    init_lines = { "@sel", "" }
+    local sel_item = context.collect_selection(source_buf, opts.start_line, opts.end_line)
+    if
+      sel_item
+      and config.options.context.ref_only_for_selection ~= false
+      and config.options.context.include_filepath ~= false
+      and sel_item.has_file ~= false
+    then
+      local ref = adapters.format_file_ref(adapter, sel_item.rel_path, sel_item.start_line, sel_item.end_line)
+      local n = sel_item.line_count or math.max(1, sel_item.end_line - sel_item.start_line + 1)
+      local unit = n == 1 and "line" or "lines"
+      init_lines = { string.format("[Copied %d %s from %s] ", n, unit, ref), "" }
+    else
+      init_lines = { "@sel", "" }
+    end
   elseif opts.include_tray and #context.tray_list() > 0 then
     init_lines = { "@tray", "" }
   end
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, init_lines)
 
-  local cols = vim.o.columns
-  local lines = vim.o.lines - vim.o.cmdheight
-  local width = math.max(54, math.floor(cols * 0.65))
-  local height = math.max(10, math.floor(lines * 0.40))
+  local pc = config.options.ui.prompt_composer or {}
+  local layout = opts.layout or pc.layout or "float"
+  local cur_win_cfg = vim.api.nvim_win_get_config(0)
+  if layout == "bottom" and cur_win_cfg and cur_win_cfg.relative ~= "" then
+    layout = "float"
+  end
 
-  local active = state.get_active()
-  local target_name = active and active.id or adapters.resolve_default().name
+  local target_name = active and active.id or adapter.name
   local tray_n = #context.tray_list()
   local tray_hint = tray_n > 0 and string.format(" | Tray: %d (%s tok)", tray_n, log.format_tokens(context.tray_tokens())) or ""
+  local clear_key = pc.clear_key or "<C-x>"
+  local history_key = pc.history_key
+  if history_key == nil then
+    history_key = "<C-r>"
+  end
+  local hist_hint = (history_key and history_key ~= "") and string.format(" | %s History", history_key) or ""
 
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.floor((lines - height) / 2),
-    col = math.floor((cols - width) / 2),
-    style = "minimal",
-    border = (config.options.ui.float or {}).border or "rounded",
-    title = string.format(" 󰚩 Prompt Composer → %s%s ", target_name, tray_hint),
-    title_pos = "center",
-    footer = " <C-s> Send | <C-b> Broadcast | <C-p> Template | <C-t> Insert @token | q Cancel ",
-    footer_pos = "center",
-  })
+  local win
+  if layout == "bottom" then
+    local h = math.max(4, pc.height or 8)
+    vim.cmd("belowright " .. h .. "split")
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+  else
+    local cols = vim.o.columns
+    local lines = vim.o.lines - vim.o.cmdheight
+    local width = math.max(54, math.floor(cols * 0.65))
+    local height = math.max(10, math.floor(lines * 0.40))
+    win = vim.api.nvim_open_win(buf, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.floor((lines - height) / 2),
+      col = math.floor((cols - width) / 2),
+      style = "minimal",
+      border = (config.options.ui.float or {}).border or "rounded",
+      title = string.format(" 󰚩 Prompt Composer (Vim) → %s%s ", target_name, tray_hint),
+      title_pos = "center",
+      footer = string.format(" <C-s>/CR Send | %s/:Clear Clear%s | <C-p> Template | <C-t> @token | q/Esc Close ", clear_key, hist_hint),
+      footer_pos = "center",
+    })
+  end
   M._win = win
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
@@ -188,7 +262,11 @@ function M.open(opts)
     end
     local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     local toks = log.estimate_tokens(text) + (opts.include_tray and context.tray_tokens() or 0)
-    vim.wo[win].winbar = string.format("%%#Comment# ~%s tokens  |  Target: %s", log.format_tokens(toks), target_name)
+    vim.wo[win].winbar = string.format(
+      "%%#Comment# ~%s tokens  |  Target: %s  |  Vim cmds: :Send :Clear :History :Close",
+      log.format_tokens(toks),
+      target_name
+    )
   end
   update_winbar()
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = update_winbar })
@@ -200,9 +278,9 @@ function M.open(opts)
       return
     end
     local act = state.get_active()
-    local adapter = act and act.adapter or adapters.resolve_default()
+    local target_adapter = act and act.adapter or adapters.resolve_default()
     local expanded = M.expand_tokens(raw, {
-      adapter = adapter,
+      adapter = target_adapter,
       bufnr = source_buf,
       start_line = opts.start_line,
       end_line = opts.end_line,
@@ -226,10 +304,56 @@ function M.open(opts)
     vim.cmd("stopinsert")
     submit(opts.broadcast == true)
   end, map_opts)
+  if pc.submit_in_normal_cr ~= false then
+    vim.keymap.set("n", "<CR>", function()
+      submit(opts.broadcast == true)
+    end, map_opts)
+  end
   vim.keymap.set({ "n", "i" }, "<C-b>", function()
     vim.cmd("stopinsert")
     submit(true)
   end, map_opts)
+  if clear_key and clear_key ~= "" then
+    vim.keymap.set({ "n", "i" }, clear_key, function()
+      M.clear()
+      update_winbar()
+    end, map_opts)
+  end
+  local function open_history()
+    local was_insert = vim.fn.mode():sub(1, 1) == "i"
+    pcall(vim.cmd, "stopinsert")
+    local opened = picker.pick_history({
+      sort = "recent",
+      title = "SuperHarness: Previous Prompts (Edit in Composer)",
+      on_select = function(rec)
+        if not rec or not rec.prompt then
+          return
+        end
+        if vim.api.nvim_buf_is_valid(buf) then
+          local new_lines = vim.split(rec.prompt, "\n", { plain = true })
+          vim.api.nvim_buf_set_lines(buf, 0, -1, false, new_lines)
+          if vim.api.nvim_win_is_valid(win) then
+            pcall(vim.api.nvim_set_current_win, win)
+            local last_row = math.max(1, #new_lines)
+            local last_line = new_lines[last_row] or ""
+            local last_col = math.max(0, #last_line - 1)
+            pcall(vim.api.nvim_win_set_cursor, win, { last_row, last_col })
+          end
+          update_winbar()
+          if was_insert then
+            vim.cmd("startinsert!")
+          end
+        end
+      end,
+    })
+    if not opened and was_insert then
+      vim.cmd("startinsert")
+    end
+  end
+
+  if history_key and history_key ~= "" then
+    vim.keymap.set({ "n", "i" }, history_key, open_history, map_opts)
+  end
   vim.keymap.set({ "n", "i" }, "<C-p>", function()
     vim.cmd("stopinsert")
     picker.pick_prompt({
@@ -258,6 +382,7 @@ function M.open(opts)
         { tok = "@staged", desc = "Staged git diff" },
         { tok = "@bufs", desc = "All open listed buffers" },
         { tok = "@qf", desc = "Quickfix list" },
+        { tok = "@changes", desc = "Files changed in current prompt" },
         { tok = "@tray", desc = "Staged Context Tray items" },
       },
       format_item = function(item)
@@ -277,6 +402,28 @@ function M.open(opts)
   end, map_opts)
   vim.keymap.set("n", "q", M.close, map_opts)
   vim.keymap.set("n", "<Esc>", M.close, map_opts)
+  vim.keymap.set({ "n", "i" }, "<C-q>", function()
+    pcall(vim.cmd, "stopinsert")
+    M.close()
+  end, map_opts)
+
+  -- Buffer-local Neovim Ex commands for power-user prompt control
+  vim.api.nvim_buf_create_user_command(buf, "Send", function()
+    submit(opts.broadcast == true)
+  end, { desc = "Send prompt to active SuperHarness agent" })
+  vim.api.nvim_buf_create_user_command(buf, "Broadcast", function()
+    submit(true)
+  end, { desc = "Broadcast prompt to all active SuperHarness sessions" })
+  vim.api.nvim_buf_create_user_command(buf, "Clear", function()
+    M.clear()
+    update_winbar()
+  end, { desc = "Clear all prompt text" })
+  vim.api.nvim_buf_create_user_command(buf, "History", function()
+    open_history()
+  end, { desc = "Search previous prompts and load into Prompt Composer" })
+  vim.api.nvim_buf_create_user_command(buf, "Close", function()
+    M.close()
+  end, { desc = "Close Prompt Composer" })
 
   pcall(vim.api.nvim_win_set_cursor, win, { vim.api.nvim_buf_line_count(buf), 0 })
   vim.cmd("startinsert")

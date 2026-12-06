@@ -5,6 +5,52 @@ local sync = require("super_harness.sync")
 
 local M = {}
 
+local guard_group = vim.api.nvim_create_augroup("SuperHarnessWinfixbufGuard", { clear = true })
+
+--- Count normal (non-floating) windows in the given tabpage
+---@param tab? integer
+---@return integer
+local function count_normal_wins(tab)
+  local n = 0
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab or 0)) do
+    if vim.api.nvim_win_is_valid(w) then
+      local cfg = vim.api.nvim_win_get_config(w)
+      if not cfg.relative or cfg.relative == "" then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+-- Never leave a sole full-screen harness window locked with winfixbuf=true (which blocks :e / pickers / enew)
+vim.api.nvim_create_autocmd({ "WinClosed", "WinEnter", "TabEnter" }, {
+  group = guard_group,
+  callback = function()
+    vim.schedule(function()
+      local wins = vim.api.nvim_tabpage_list_wins(0)
+      local normal = {}
+      for _, w in ipairs(wins) do
+        if vim.api.nvim_win_is_valid(w) then
+          local cfg = vim.api.nvim_win_get_config(w)
+          if not cfg.relative or cfg.relative == "" then
+            table.insert(normal, w)
+          end
+        end
+      end
+      if #normal == 1 then
+        local sole = normal[1]
+        local buf = vim.api.nvim_win_get_buf(sole)
+        if vim.b[buf].super_harness_buf then
+          pcall(function()
+            vim.wo[sole].winfixbuf = false
+          end)
+        end
+      end
+    end)
+  end,
+})
+
 --- Compute floating window geometry
 ---@param fullscreen? boolean
 ---@return table
@@ -80,9 +126,12 @@ function M.open(bufnr, layout, title)
   vim.wo[winid].number = false
   vim.wo[winid].relativenumber = false
   vim.wo[winid].signcolumn = "no"
-  pcall(function()
-    vim.wo[winid].winfixbuf = true
-  end)
+  -- Only lock winfixbuf when another normal window exists; locking a sole full-screen window traps the user (E1513)
+  if layout ~= "tab" and count_normal_wins(vim.api.nvim_win_get_tabpage(winid)) > 1 then
+    pcall(function()
+      vim.wo[winid].winfixbuf = true
+    end)
+  end
   return winid
 end
 
@@ -96,6 +145,21 @@ function M.is_visible(sess)
   return vim.api.nvim_win_get_buf(sess.winid) == sess.bufnr
 end
 
+--- Check if a session's buffer is currently visible in any window of the active tabpage
+---@param sess SuperHarnessSession
+---@return boolean
+function M.is_buf_visible(sess)
+  if not sess or not sess.bufnr or not vim.api.nvim_buf_is_valid(sess.bufnr) then
+    return false
+  end
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == sess.bufnr then
+      return true
+    end
+  end
+  return false
+end
+
 --- Hide a session window without killing its background PTY
 ---@param sess SuperHarnessSession
 ---@return boolean
@@ -104,10 +168,33 @@ function M.hide(sess)
     return false
   end
   if sess.winid and vim.api.nvim_win_is_valid(sess.winid) then
-    if #vim.api.nvim_list_wins() > 1 then
+    pcall(function()
+      vim.wo[sess.winid].winfixbuf = false
+    end)
+    local tab = vim.api.nvim_win_get_tabpage(sess.winid)
+    local cfg = vim.api.nvim_win_get_config(sess.winid)
+    local is_float = cfg.relative and cfg.relative ~= ""
+    if is_float or count_normal_wins(tab) > 1 then
       pcall(vim.api.nvim_win_close, sess.winid, false)
     else
-      vim.cmd("enew")
+      -- Sole full-screen window: reuse an existing listed code buffer instead of creating empty [No Name] buffers
+      local target_buf = nil
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if b ~= sess.bufnr and vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and log.is_code_buffer(b) then
+          local name = vim.api.nvim_buf_get_name(b)
+          if name ~= "" then
+            target_buf = b
+            break
+          end
+        end
+      end
+      if target_buf then
+        pcall(vim.api.nvim_win_set_buf, sess.winid, target_buf)
+      else
+        pcall(vim.api.nvim_win_call, sess.winid, function()
+          vim.cmd("enew")
+        end)
+      end
     end
   end
   sess.winid = nil
@@ -359,6 +446,35 @@ function M.attach_term_keymaps(sess)
   vim.keymap.set({ "n", "t" }, "<M-z>", function()
     M.zoom(sess)
   end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Toggle zoom" }))
+
+  -- Open Neovim Prompt Composer (full Vim keybindings, motions, :commands, quick clear) from harness terminal
+  local function open_nvim_prompt()
+    pcall(vim.cmd, "stopinsert")
+    local ok_in, input_ui = pcall(require, "super_harness.ui.input")
+    if ok_in and input_ui.open then
+      input_ui.open()
+    end
+  end
+
+  local quick_edit = (config.options.keymaps or {}).quick_edit
+  if quick_edit == nil then
+    quick_edit = "<M-x>"
+  end
+  if type(quick_edit) == "string" and quick_edit ~= "" then
+    vim.keymap.set({ "n", "t" }, quick_edit, open_nvim_prompt, vim.tbl_extend("force", opts, { desc = "SuperHarness: Edit prompt in Neovim buffer" }))
+  elseif type(quick_edit) == "table" then
+    for _, key in ipairs(quick_edit) do
+      if type(key) == "string" and key ~= "" then
+        vim.keymap.set({ "n", "t" }, key, open_nvim_prompt, vim.tbl_extend("force", opts, { desc = "SuperHarness: Edit prompt in Neovim buffer" }))
+      end
+    end
+  end
+  vim.keymap.set("n", "c", open_nvim_prompt, vim.tbl_extend("force", opts, { desc = "SuperHarness: Edit prompt in Neovim buffer" }))
+  vim.keymap.set("n", "X", function()
+    if sess.job_id and sess.state ~= "exited" then
+      pcall(vim.api.nvim_chan_send, sess.job_id, "\21")
+    end
+  end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Clear current terminal prompt line (Ctrl-U)" }))
 
   local function open_under_cursor()
     local cur = vim.api.nvim_win_get_cursor(0)

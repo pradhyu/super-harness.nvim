@@ -31,6 +31,54 @@ M.active_id = nil
 M._counters = {}
 ---@type integer|nil
 M.last_code_win = nil
+---@type { bufnr: integer, start_line: integer, end_line: integer, time_ms: integer, consumed: boolean }|nil
+M.pending_selection = nil
+
+local uv = vim.uv or vim.loop
+
+--- Record a visual selection from a code buffer for auto-attach when focusing a harness
+---@param sel { bufnr: integer, start_line: integer, end_line: integer }|nil
+function M.set_pending_selection(sel)
+  if not sel or not sel.bufnr or not sel.start_line or not sel.end_line then
+    M.pending_selection = nil
+    return
+  end
+  local now_ms = (uv and uv.now and uv.now()) or (os.time() * 1000)
+  M.pending_selection = {
+    bufnr = sel.bufnr,
+    start_line = math.min(sel.start_line, sel.end_line),
+    end_line = math.max(sel.start_line, sel.end_line),
+    time_ms = now_ms,
+    consumed = false,
+  }
+end
+
+--- Clear any pending visual selection
+function M.clear_pending_selection()
+  M.pending_selection = nil
+end
+
+--- Consume the pending visual selection once if still fresh and valid
+---@param max_age_ms? integer
+---@return { bufnr: integer, start_line: integer, end_line: integer, time_ms: integer, consumed: boolean }|nil
+function M.consume_pending_selection(max_age_ms)
+  local sel = M.pending_selection
+  if not sel or sel.consumed then
+    return nil
+  end
+  local now_ms = (uv and uv.now and uv.now()) or (os.time() * 1000)
+  local limit = max_age_ms or 5000
+  if limit > 0 and (now_ms - (sel.time_ms or 0)) > limit then
+    M.pending_selection = nil
+    return nil
+  end
+  if not vim.api.nvim_buf_is_valid(sel.bufnr) then
+    M.pending_selection = nil
+    return nil
+  end
+  sel.consumed = true
+  return sel
+end
 
 --- Generate a unique session ID
 ---@param adapter_name string
@@ -119,6 +167,7 @@ function M.reset()
   M.order = {}
   M.active_id = nil
   M._counters = {}
+  M.pending_selection = nil
 end
 
 return M

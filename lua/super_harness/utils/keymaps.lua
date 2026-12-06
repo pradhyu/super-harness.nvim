@@ -1,11 +1,16 @@
 local config = require("super_harness.config")
+local state = require("super_harness.state")
 
 local M = {}
 
 local function visual_range()
   local s = vim.fn.line("v")
   local e = vim.fn.line(".")
-  return { start_line = math.min(s, e), end_line = math.max(s, e) }
+  return {
+    bufnr = vim.api.nvim_get_current_buf(),
+    start_line = math.min(s, e),
+    end_line = math.max(s, e),
+  }
 end
 
 local function visual_wrapper(fn)
@@ -13,6 +18,7 @@ local function visual_wrapper(fn)
     local r = visual_range()
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "n", false)
     vim.schedule(function()
+      state.clear_pending_selection()
       fn(r)
     end)
   end
@@ -32,13 +38,29 @@ function M.setup(sh)
   end
 
   bind({ "n", "t" }, km.toggle, function() sh.toggle() end, "Toggle Active Agent")
+  bind("v", km.toggle, visual_wrapper(function(r)
+    if config.options.context.auto_send_selection_on_focus ~= false then
+      sh.send_context("selection", r)
+    else
+      sh.toggle()
+    end
+  end), "Focus Agent with Selection")
   bind({ "n", "t" }, km.toggle_float, function() sh.toggle(nil, { layout = "float" }) end, "Toggle Floating Agent")
+  bind("v", km.toggle_float, visual_wrapper(function(r)
+    sh.toggle(nil, { layout = "float" })
+    if config.options.context.auto_send_selection_on_focus ~= false then
+      sh.send_context("selection", vim.tbl_extend("force", r, { focus = false }))
+    end
+  end), "Focus Floating Agent with Selection")
   bind("n", km.new_session, function() sh.new_session() end, "New Named Agent Session")
   bind("n", km.select_session, function() sh.pick_session() end, "Select / Switch Session")
   bind("n", km.hud, function() sh.hud() end, "Control Center HUD")
   bind("n", km.qa_transcript, function() sh.transcript() end, "Collapsible Q&A Transcript")
 
-  bind("n", km.compose, function() sh.compose() end, "Prompt Composer")
+  bind({ "n", "t" }, km.compose, function()
+    pcall(vim.cmd, "stopinsert")
+    sh.compose()
+  end, "Prompt Composer (Neovim Vim Editing)")
   bind("v", km.compose, visual_wrapper(function(r) sh.compose(r) end), "Compose with Selection")
 
   bind("n", km.send_selection, function() sh.send_context("scope") end, "Send Enclosing Scope / File")
@@ -59,6 +81,7 @@ function M.setup(sh)
   bind("v", km.broadcast, visual_wrapper(function(r) sh.broadcast(r) end), "Broadcast Selection")
 
   bind("n", km.review_changes, function() sh.review() end, "Review Agent Changes")
+  bind("n", km.changes_sidebar, function() sh.changes_sidebar() end, "Toggle Prompt Changes Sidebar")
   bind("n", km.add_comment, function() sh.add_comment() end, "Add Inline Review Comment")
   bind("v", km.add_comment, visual_wrapper(function(r) sh.add_comment(r) end), "Add Comment on Selection")
   bind("n", km.dispatch_comments, function() sh.dispatch_comments() end, "Dispatch Review Comments")

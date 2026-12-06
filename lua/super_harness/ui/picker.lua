@@ -9,7 +9,7 @@ local window = require("super_harness.ui.window")
 local M = {}
 
 --- Multi-backend picker (Snacks.picker -> Telescope -> vim.ui.select)
----@param opts { title: string, items: table[], format_item: fun(item:table):string, on_select: fun(item:table) }
+---@param opts { title: string, items: table[], format_item: fun(item:table):string, ordinal_item?: fun(item:table):string, preview_item?: fun(item:table):string, preview_title?: string, preview_ft?: string, on_select: fun(item:table) }
 function M.select(opts)
   local items = opts.items or {}
   if #items == 0 then
@@ -24,9 +24,16 @@ function M.select(opts)
     if ok_snacks and snacks.picker and snacks.picker.pick then
       local picker_items = {}
       for idx, item in ipairs(items) do
-        table.insert(picker_items, { idx = idx, text = opts.format_item(item), raw = item })
+        local entry = { idx = idx, text = opts.format_item(item), raw = item }
+        if opts.preview_item then
+          entry.preview = {
+            text = tostring(opts.preview_item(item) or ""),
+            ft = opts.preview_ft or "markdown",
+          }
+        end
+        table.insert(picker_items, entry)
       end
-      snacks.picker.pick({
+      local snacks_opts = {
         title = opts.title or "SuperHarness",
         items = picker_items,
         format = "text",
@@ -36,7 +43,11 @@ function M.select(opts)
             opts.on_select(picked.raw)
           end
         end,
-      })
+      }
+      if opts.preview_item then
+        snacks_opts.preview = "preview"
+      end
+      snacks.picker.pick(snacks_opts)
       return
     end
   end
@@ -48,16 +59,35 @@ function M.select(opts)
       local conf = require("telescope.config").values
       local actions = require("telescope.actions")
       local action_state = require("telescope.actions.state")
+      local previewer = nil
+      if opts.preview_item then
+        local ok_prev, previewers = pcall(require, "telescope.previewers")
+        if ok_prev and previewers.new_buffer_previewer then
+          previewer = previewers.new_buffer_previewer({
+            title = opts.preview_title or "Preview",
+            define_preview = function(self, entry)
+              local text = (entry and entry.value) and opts.preview_item(entry.value) or ""
+              local lines = vim.split(tostring(text), "\n", { plain = true })
+              vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, lines)
+              if opts.preview_ft then
+                vim.bo[self.state.bufnr].filetype = opts.preview_ft
+              end
+            end,
+          })
+        end
+      end
       pickers.new({}, {
         prompt_title = opts.title or "SuperHarness",
         finder = finders.new_table({
           results = items,
           entry_maker = function(item)
             local lbl = opts.format_item(item)
-            return { value = item, display = lbl, ordinal = lbl }
+            local ord = opts.ordinal_item and opts.ordinal_item(item) or lbl
+            return { value = item, display = lbl, ordinal = ord }
           end,
         }),
         sorter = conf.generic_sorter({}),
+        previewer = previewer,
         attach_mappings = function(prompt_bufnr)
           actions.select_default:replace(function()
             actions.close(prompt_bufnr)
@@ -166,23 +196,45 @@ function M.pick_prompt(opts)
   })
 end
 
-function M.pick_history()
-  local hist = context.get_history()
+---@param opts? { sort?: "frecency"|"recent", title?: string, on_select?: fun(rec:table) }
+---@return boolean opened
+function M.pick_history(opts)
+  opts = opts or {}
+  local hist = context.get_history({ sort = opts.sort })
   if #hist == 0 then
     log.info("Prompt history is empty.")
-    return
+    return false
   end
+  local is_recent = opts.sort == "recent"
   M.select({
-    title = "SuperHarness: Prompt History (Frecency)",
+    title = opts.title or (is_recent and "SuperHarness: Previous Prompts (Recent)" or "SuperHarness: Prompt History (Frecency)"),
     items = hist,
     format_item = function(rec)
-      local preview = (rec.prompt or ""):gsub("\n", " ")
+      local preview = (rec.prompt or ""):gsub("\r?\n", " ")
+      if is_recent then
+        local age = rec.last_used and log.format_duration(math.max(0, os.time() - rec.last_used)) or ""
+        local age_str = age ~= "" and (age .. " ago") or "recent"
+        return string.format("%-10s  [%-11s]  %s", age_str, rec.harness or "any", log.truncate(preview, 72))
+      end
       return string.format("🔥 %2dx  [%-11s]  %s", rec.count or 1, rec.harness or "any", log.truncate(preview, 72))
     end,
+    ordinal_item = function(rec)
+      return string.format("%s %s", rec.harness or "", (rec.prompt or ""):gsub("\r?\n", " "))
+    end,
+    preview_item = function(rec)
+      return rec.prompt or ""
+    end,
+    preview_title = "Prompt Preview",
+    preview_ft = "markdown",
     on_select = function(rec)
-      backends.send(rec.prompt, { focus = true })
+      if opts.on_select then
+        opts.on_select(rec)
+      else
+        backends.send(rec.prompt, { focus = true })
+      end
     end,
   })
+  return true
 end
 
 function M.pick_slash()

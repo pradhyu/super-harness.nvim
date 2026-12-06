@@ -13,6 +13,7 @@ local input = require("super_harness.ui.input")
 local hud = require("super_harness.ui.hud")
 local transcript = require("super_harness.ui.transcript")
 local approval = require("super_harness.ui.approval")
+local changes_sidebar = require("super_harness.ui.changes_sidebar")
 local statusline = require("super_harness.ui.statusline")
 local keymaps = require("super_harness.utils.keymaps")
 
@@ -53,6 +54,7 @@ function M.reload()
   pcall(hud.close)
   pcall(transcript.close)
   pcall(approval.close)
+  pcall(changes_sidebar.close)
   pcall(input.close)
   pcall(diffsplit.close)
   state.reset()
@@ -146,6 +148,14 @@ end
 function M.send_context(kind, opts)
   opts = opts or {}
   local item
+  local submit = opts.submit
+  if submit == nil then
+    if opts.prompt and vim.trim(opts.prompt) ~= "" then
+      submit = config.options.session.auto_submit ~= false
+    else
+      submit = config.options.context.auto_submit == true
+    end
+  end
 
   if kind == "tray" then
     local tray = context.tray_list()
@@ -153,7 +163,12 @@ function M.send_context(kind, opts)
       log.info("Context Tray is empty.")
       return false, "Empty tray"
     end
-    local ok, err = backends.send(opts.prompt or "", { context_items = tray, focus = opts.focus ~= false })
+    local ok, err = backends.send(opts.prompt or "", {
+      id = opts.id,
+      context_items = tray,
+      focus = opts.focus ~= false,
+      submit = submit,
+    })
     if ok and config.options.context.clear_tray_on_send then
       context.tray_clear()
     end
@@ -174,6 +189,8 @@ function M.send_context(kind, opts)
     item = context.collect_buffers()
   elseif kind == "quickfix" then
     item = context.collect_quickfix()
+  elseif kind == "changes" then
+    item = context.collect_prompt_changes({ cwd = opts.cwd })
   else
     item = context.collect_file(opts.bufnr)
   end
@@ -182,7 +199,12 @@ function M.send_context(kind, opts)
     log.info("No " .. tostring(kind) .. " context available.")
     return false, "No context"
   end
-  return backends.send(opts.prompt or "", { context_items = { item }, focus = opts.focus ~= false })
+  return backends.send(opts.prompt or "", {
+    id = opts.id,
+    context_items = { item },
+    focus = opts.focus ~= false,
+    submit = submit,
+  })
 end
 
 function M.tray_add_current(opts)
@@ -201,12 +223,26 @@ function M.compose(opts)
   input.open(opts)
 end
 
+function M.toggle_prompt_mode(enabled)
+  if enabled == nil then
+    config.options.ui.nvim_prompt = not config.options.ui.nvim_prompt
+  else
+    config.options.ui.nvim_prompt = enabled == true
+  end
+  local mode_label = config.options.ui.nvim_prompt and "Neovim Prompt (full Vim keybindings)" or "Direct Terminal"
+  log.info("Prompt mode: " .. mode_label)
+  if config.options.ui.nvim_prompt then
+    input.open()
+  end
+  return config.options.ui.nvim_prompt
+end
+
 function M.pick_prompt(opts)
   picker.pick_prompt(opts)
 end
 
-function M.pick_history()
-  picker.pick_history()
+function M.pick_history(opts)
+  picker.pick_history(opts)
 end
 
 function M.broadcast(opts)
@@ -225,6 +261,29 @@ function M.review()
   diffsplit.open(function()
     M.dispatch_comments()
   end)
+end
+
+function M.changes_sidebar(opts)
+  return changes_sidebar.toggle(opts)
+end
+
+function M.toggle_changes_sidebar(enabled)
+  local cfg = config.options.ui.changes_sidebar or {}
+  config.options.ui.changes_sidebar = cfg
+  if enabled == nil then
+    cfg.enabled = not cfg.enabled
+  else
+    cfg.enabled = enabled == true
+  end
+  if cfg.enabled then
+    review.refresh_prompt_changes()
+    changes_sidebar.open({ focus = false })
+    log.info("Prompt Changes Sidebar enabled.")
+  else
+    changes_sidebar.close()
+    log.info("Prompt Changes Sidebar disabled.")
+  end
+  return cfg.enabled
 end
 
 function M.populate_quickfix(open_qf)

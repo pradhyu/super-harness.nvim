@@ -1,6 +1,7 @@
 local config = require("super_harness.config")
 local state = require("super_harness.state")
 local log = require("super_harness.utils.log")
+local window = require("super_harness.ui.window")
 
 local M = {}
 
@@ -69,27 +70,49 @@ local function is_border_only(line)
   return vim.trim(s) == ""
 end
 
+--- Check if a line is a real interactive selector navigation hint (not just `Esc to cancel` during thinking)
+---@param lower string
+---@return boolean
+local function is_selector_nav_hint(lower)
+  return lower:find("enter to select", 1, true) ~= nil
+    or lower:find("enter to submit", 1, true) ~= nil
+    or lower:find("enter to confirm", 1, true) ~= nil
+    or lower:find("space to toggle", 1, true) ~= nil
+    or lower:find("space to select", 1, true) ~= nil
+    or (
+      (lower:find("↑/↓", 1, true) or lower:find("j/k", 1, true))
+      and (lower:find("navigate", 1, true) or lower:find("select", 1, true) or lower:find("submit", 1, true))
+    )
+end
+
 --- Check if a line is a TUI navigation/footer hint rather than a question or option
 ---@param lower string
 ---@return boolean
 local function is_hint_line(lower)
-  return lower:find("enter to select", 1, true) ~= nil
-    or lower:find("enter to submit", 1, true) ~= nil
-    or lower:find("enter to confirm", 1, true) ~= nil
+  return is_selector_nav_hint(lower)
     or lower:find("enter to continue", 1, true) ~= nil
-    or lower:find("space to toggle", 1, true) ~= nil
-    or lower:find("space to select", 1, true) ~= nil
     or lower:find("esc to cancel", 1, true) ~= nil
     or lower:find("esc to dismiss", 1, true) ~= nil
     or lower:find("esc to skip", 1, true) ~= nil
-    or lower:find("↑/↓", 1, true) ~= nil
     or lower:find("select all that apply", 1, true) ~= nil
     or lower:find("select an option", 1, true) ~= nil
     or lower:find("choose an option", 1, true) ~= nil
-    or (
-      (lower:find("↑", 1, true) or lower:find("↓", 1, true) or lower:find("j/k", 1, true))
-      and (lower:find("navigate", 1, true) or lower:find("select", 1, true) or lower:find("cancel", 1, true) or lower:find("submit", 1, true))
-    )
+end
+
+--- Reject lines that clearly belong to a TUI status bar / metadata footer rather than an option label
+---@param line string
+---@return boolean
+local function is_status_bar_line(line)
+  local lower = line:lower()
+  return #line > 68
+    or line:find("│", 1, true) ~= nil
+    or line:find("·", 1, true) ~= nil
+    or line:find("•", 1, true) ~= nil
+    or lower:find("ctrl+", 1, true) ~= nil
+    or lower:find("shift+", 1, true) ~= nil
+    or lower:find("alt+", 1, true) ~= nil
+    or lower:find("tokens", 1, true) ~= nil
+    or line:find("%d+%%") ~= nil
 end
 
 --- Try to parse a single line as an interactive option row
@@ -220,62 +243,69 @@ end
 ---@return table prompt
 function M.parse_prompt(text)
   local raw_lines = vim.split(tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })
+  -- Keep blank lines as empty-string separators so scrollback / status bars never merge into option blocks
   local cleaned = {}
+  local prev_blank = true
   for _, l in ipairs(raw_lines) do
-    if not is_border_only(l) then
+    if is_border_only(l) then
+      if not prev_blank then
+        table.insert(cleaned, "")
+        prev_blank = true
+      end
+    else
       local c = clean_tui_line(l)
       if c ~= "" then
         table.insert(cleaned, c)
+        prev_blank = false
+      elseif not prev_blank then
+        table.insert(cleaned, "")
+        prev_blank = true
       end
     end
+  end
+  while #cleaned > 0 and cleaned[#cleaned] == "" do
+    table.remove(cleaned)
   end
 
   local progress = nil
   local multi_hint = false
   local has_nav_hint = false
+  local nav_hint_idx = nil
   local hints = {}
   local is_hint = {}
 
   for idx, line in ipairs(cleaned) do
-    local lower = line:lower()
-    local q_cur, q_tot = lower:match("question%s+(%d+)%s*/%s*(%d+)")
-    if not q_cur then
-      q_cur, q_tot = lower:match("question%s+(%d+)%s+of%s+(%d+)")
-    end
-    if q_cur and q_tot then
-      progress = q_cur .. "/" .. q_tot
-    end
+    if line ~= "" then
+      local lower = line:lower()
+      local q_cur, q_tot = lower:match("question%s+(%d+)%s*/%s*(%d+)")
+      if not q_cur then
+        q_cur, q_tot = lower:match("question%s+(%d+)%s+of%s+(%d+)")
+      end
+      if q_cur and q_tot then
+        progress = q_cur .. "/" .. q_tot
+      end
 
-    if lower:find("space to toggle", 1, true)
-      or lower:find("space to select", 1, true)
-      or lower:find("select all that apply", 1, true)
-    then
-      multi_hint = true
-    end
-
-    if is_hint_line(lower) then
-      is_hint[idx] = true
-      table.insert(hints, line)
-      if lower:find("enter to select", 1, true)
-        or lower:find("enter to submit", 1, true)
-        or lower:find("enter to confirm", 1, true)
-        or lower:find("enter to continue", 1, true)
-        or lower:find("space to toggle", 1, true)
+      if lower:find("space to toggle", 1, true)
         or lower:find("space to select", 1, true)
-        or lower:find("esc to cancel", 1, true)
-        or lower:find("esc to dismiss", 1, true)
-        or lower:find("↑/↓", 1, true)
-        or ((lower:find("↑", 1, true) or lower:find("↓", 1, true) or lower:find("j/k", 1, true))
-          and (lower:find("navigate", 1, true) or lower:find("select", 1, true) or lower:find("submit", 1, true) or lower:find("cancel", 1, true)))
+        or lower:find("select all that apply", 1, true)
       then
-        has_nav_hint = true
+        multi_hint = true
+      end
+
+      if is_hint_line(lower) then
+        is_hint[idx] = true
+        table.insert(hints, line)
+        if is_selector_nav_hint(lower) then
+          has_nav_hint = true
+          nav_hint_idx = idx
+        end
       end
     end
   end
 
-  -- Anchor search to the bottom-most interactive block so earlier scrollback lists are never mixed in.
-  local bottom_limit = #cleaned
-  while bottom_limit >= 1 and is_hint[bottom_limit] do
+  -- Anchor search ABOVE the selector nav hint (if present) so status bars below the hint are never scraped.
+  local bottom_limit = nav_hint_idx and (nav_hint_idx - 1) or #cleaned
+  while bottom_limit >= 1 and (cleaned[bottom_limit] == "" or is_hint[bottom_limit]) do
     bottom_limit = bottom_limit - 1
   end
 
@@ -284,7 +314,7 @@ function M.parse_prompt(text)
   local first_opt_idx = nil
   local i = bottom_limit
   while i >= 1 do
-    if is_hint[i] then
+    if cleaned[i] == "" or is_hint[i] then
       break
     end
     local opt = parse_option_line(cleaned[i])
@@ -298,29 +328,31 @@ function M.parse_prompt(text)
   end
 
   -- Second pass: handle unnumbered cursor-based menus (e.g. `❯ Allow once` / `Always allow ...` / `Deny`)
-  -- where only the active row has `❯`/`▶`/`▸` and unselected rows below it are plain text above the nav hint.
-  if #options < 2 and has_nav_hint and bottom_limit >= 2 then
+  -- ONLY when a real selector nav hint is directly below the menu, and stop on blank lines or status-bar lines.
+  if #options < 2 and has_nav_hint and nav_hint_idx and bottom_limit >= 2 then
     local cursor_idx = nil
-    local search_top = math.max(1, bottom_limit - 8)
+    local search_top = math.max(1, bottom_limit - 6)
     for k = bottom_limit, search_top, -1 do
-      if not is_hint[k] then
-        local opt = parse_option_line(cleaned[k])
-        if opt and opt.selected then
-          cursor_idx = k
-          break
-        end
+      if cleaned[k] == "" or is_hint[k] then
+        break
+      end
+      local opt = parse_option_line(cleaned[k])
+      if opt and opt.selected then
+        cursor_idx = k
+        break
       end
     end
     if cursor_idx then
       local menu_opts = {}
       local menu_top = cursor_idx
-      -- Include unselected short option rows above cursor_idx only if they look like sibling choices (not a question ending in `?` or `:`)
+      local valid_menu = true
+      -- Include unselected short option rows above cursor_idx (stopping at blank lines, questions, or status lines)
       local k = cursor_idx - 1
-      while k >= search_top and not is_hint[k] do
+      while k >= search_top and cleaned[k] ~= "" and not is_hint[k] do
         local line = cleaned[k]
         local ends_q = line:sub(-1) == "?" or line:sub(-1) == ":"
         local is_prog = line:lower():match("^question%s+%d+") ~= nil
-        if ends_q or is_prog or #line > 72 then
+        if ends_q or is_prog or is_status_bar_line(line) then
           break
         end
         local parsed_k = parse_option_line(line)
@@ -328,14 +360,20 @@ function M.parse_prompt(text)
         menu_top = k
         k = k - 1
       end
-      -- Add the cursor row itself and all non-hint rows down to bottom_limit
+      -- Add the cursor row itself and contiguous plain option rows down to bottom_limit
       for m = cursor_idx, bottom_limit do
-        if not is_hint[m] then
-          local parsed_m = parse_option_line(cleaned[m])
-          table.insert(menu_opts, parsed_m or make_plain_option(cleaned[m]))
+        local line = cleaned[m]
+        if line == "" or is_hint[m] then
+          break
         end
+        local parsed_m = parse_option_line(line)
+        if not parsed_m and is_status_bar_line(line) then
+          valid_menu = false
+          break
+        end
+        table.insert(menu_opts, parsed_m or make_plain_option(line))
       end
-      if #menu_opts >= 2 then
+      if valid_menu and #menu_opts >= 2 then
         options = menu_opts
         first_opt_idx = menu_top
       end
@@ -361,12 +399,15 @@ function M.parse_prompt(text)
     first_opt_idx = nil
   end
 
-  -- Collect up to 4 question lines immediately above the option block (or at the bottom for confirm prompts)
+  -- Collect up to 4 non-empty question lines immediately above the option block (or at the bottom for confirm prompts)
   local question_lines = {}
   local q_end = first_opt_idx and (first_opt_idx - 1) or bottom_limit
+  while q_end >= 1 and cleaned[q_end] == "" do
+    q_end = q_end - 1
+  end
   for k = math.max(1, q_end - 6), q_end do
     local line = cleaned[k]
-    if line and not is_hint[k] then
+    if line and line ~= "" and not is_hint[k] then
       local lower = line:lower()
       if not lower:match("^question%s+%d+") then
         table.insert(question_lines, line)
@@ -385,7 +426,7 @@ function M.parse_prompt(text)
   local has_yn = full_lower:find("%[y/n%]") ~= nil
     or full_lower:find("%(y/n%)") ~= nil
     or full_lower:find("yes/no", 1, true) ~= nil
-  local has_press_enter = full_lower:find("press enter", 1, true) ~= nil
+  local has_press_enter = full_lower:find("press enter to continue", 1, true) ~= nil
     or full_lower:find("press any key", 1, true) ~= nil
 
   local kind
@@ -813,6 +854,9 @@ function M.open(sess, opts)
   end
 
   if opts.auto then
+    if sess and window.is_buf_visible(sess) then
+      return nil, nil
+    end
     if not prompt.is_interactive then
       return nil, nil
     end

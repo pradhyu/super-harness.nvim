@@ -5,6 +5,8 @@ local git = require("super_harness.context.git")
 local M = {}
 
 M._last_flush_time = nil
+M._in_check = false
+M._notified_conflicts = {}
 
 --- Pre-prompt auto-flush: safely save modified file-backed buffers before agent runs
 ---@return integer saved_count
@@ -63,49 +65,58 @@ end
 
 --- Safely reload unmodified buffers while preserving cursor/view/folds, and guard unsaved conflicts
 function M.check_and_reload()
-  if not config.options.sync.silent_autoread then
+  if not config.options.sync.silent_autoread or M._in_check then
     return
   end
+  M._in_check = true
 
-  -- Save views of visible code windows so reload preserves cursor & folds
-  local saved_views = {}
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    local b = vim.api.nvim_win_get_buf(win)
-    if log.is_code_buffer(b) then
-      local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
-      if ok and view then
-        saved_views[win] = view
+  local ok_run, err_run = pcall(function()
+    -- Save views of visible code windows so reload preserves cursor & folds
+    local saved_views = {}
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local b = vim.api.nvim_win_get_buf(win)
+      if log.is_code_buffer(b) then
+        local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
+        if ok and view then
+          saved_views[win] = view
+        end
       end
     end
-  end
 
-  -- Check for unsaved conflicts before checktime
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and log.is_code_buffer(buf) and vim.bo[buf].modified then
-      local path = vim.api.nvim_buf_get_name(buf)
-      if path ~= "" and vim.fn.filereadable(path) == 1 then
-        local mtime = vim.fn.getftime(path)
-        if M._last_flush_time and mtime > M._last_flush_time then
-          local rel = git.rel_path(path)
-          local action = config.options.sync.conflict_action or "diff"
-          log.warn("Buffer Sync Shield: '" .. rel .. "' changed on disk while buffer has unsaved edits.")
-          if action == "diff" then
-            M.open_conflict_diff(buf)
+    -- Check for unsaved conflicts before checktime (once per buffer+mtime to avoid recursive tab/buffer spam)
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(buf) and log.is_code_buffer(buf) and vim.bo[buf].modified then
+        local path = vim.api.nvim_buf_get_name(buf)
+        if path ~= "" and vim.fn.filereadable(path) == 1 then
+          local mtime = vim.fn.getftime(path)
+          if M._last_flush_time and mtime > M._last_flush_time and M._notified_conflicts[buf] ~= mtime then
+            M._notified_conflicts[buf] = mtime
+            local rel = git.rel_path(path)
+            local action = config.options.sync.conflict_action or "diff"
+            log.warn("Buffer Sync Shield: '" .. rel .. "' changed on disk while buffer has unsaved edits.")
+            if action == "diff" then
+              M.open_conflict_diff(buf)
+            end
           end
         end
       end
     end
-  end
 
-  pcall(vim.cmd, "silent! checktime")
+    pcall(vim.cmd, "silent! checktime")
 
-  -- Restore cursor & fold views
-  for win, view in pairs(saved_views) do
-    if vim.api.nvim_win_is_valid(win) then
-      pcall(vim.api.nvim_win_call, win, function()
-        vim.fn.winrestview(view)
-      end)
+    -- Restore cursor & fold views
+    for win, view in pairs(saved_views) do
+      if vim.api.nvim_win_is_valid(win) then
+        pcall(vim.api.nvim_win_call, win, function()
+          vim.fn.winrestview(view)
+        end)
+      end
     end
+  end)
+
+  M._in_check = false
+  if not ok_run then
+    log.debug("check_and_reload error: " .. tostring(err_run))
   end
 end
 

@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Single-executable $EDITOR / $VISUAL wrapper for SuperHarness / nvim-cli.
+# Opens the target file in the host Neovim instance and blocks until :wq / :q.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$SCRIPT_DIR/nvim-cli" edit --wait "$@"

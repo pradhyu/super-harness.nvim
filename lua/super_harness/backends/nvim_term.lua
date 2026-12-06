@@ -44,7 +44,7 @@ function M.is_in_background(sess)
   if not M._nvim_focused then
     return true
   end
-  if not window.is_visible(sess) then
+  if not window.is_buf_visible(sess) then
     return true
   end
   if when == "unfocused" then
@@ -155,7 +155,7 @@ function M._notify_session(sess, kind, title, msg, level)
         if ncfg.focus_terminal_on_click ~= false then
           log.focus_host_window()
         end
-        if kind == "attention" and attention_style == "neovim" then
+        if kind == "attention" and attention_style == "neovim" and not window.is_buf_visible(sess) then
           M._open_attention_ui(sess)
         else
           M.open_session(sess, {
@@ -173,7 +173,7 @@ function M._notify_session(sess, kind, title, msg, level)
     })
   end
 
-  if kind == "attention" and ncfg.auto_open_on_attention ~= false then
+  if kind == "attention" and ncfg.auto_open_on_attention ~= false and not window.is_buf_visible(sess) then
     M._open_attention_ui(sess)
   end
 
@@ -224,11 +224,28 @@ function M._check_rendered_screen(sess)
   end
   local screen_state = sess.adapter.status_detector(tail)
   if screen_state == "awaiting_input" then
+    -- Verify there is actually a parsed interactive prompt before firing notifications or popups
+    local ok_ap, approval = pcall(require, "super_harness.ui.approval")
+    local parsed = (ok_ap and approval.parse_prompt) and approval.parse_prompt(tail) or nil
+    if parsed and not parsed.is_interactive then
+      if sess.state == "awaiting_input" then
+        sess.state = "thinking"
+        sess._last_prompt_sig = nil
+        if ok_ap and approval.is_open() and approval._sess == sess then
+          approval.close()
+        end
+        emit("SuperHarnessState", { id = sess.id, adapter = sess.adapter.name, state = sess.state })
+      end
+      return nil
+    end
+
     if sess.state ~= "awaiting_input" then
       sess.state = "awaiting_input"
       emit("SuperHarnessState", { id = sess.id, adapter = sess.adapter.name, state = "awaiting_input" })
-      local msg = string.format("%s %s is waiting for your attention/input", sess.adapter.icon or "󰚩", sess.id)
-      M._notify_session(sess, "attention", "SuperHarness: Attention Needed", msg, vim.log.levels.WARN)
+      if not (parsed and parsed.sig and sess._last_prompt_sig == parsed.sig) then
+        local msg = string.format("%s %s is waiting for your attention/input", sess.adapter.icon or "󰚩", sess.id)
+        M._notify_session(sess, "attention", "SuperHarness: Attention Needed", msg, vim.log.levels.WARN)
+      end
     end
   elseif sess.state == "awaiting_input" then
     -- Interactive prompt is no longer visible at the bottom of the terminal

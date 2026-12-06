@@ -367,6 +367,12 @@ end
 function fallback_api.open_file(filepath, opts)
   opts = opts or {}
   local fullpath = vim.fn.fnamemodify(filepath, ":p")
+  local prev_win = vim.api.nvim_get_current_win()
+  local prev_buf = vim.api.nvim_win_get_buf(prev_win)
+  local prev_is_term = vim.bo[prev_buf].buftype == "terminal" or vim.b[prev_buf].super_harness_buf == true
+  if opts.wait then
+    pcall(vim.cmd, "stopinsert")
+  end
   local target_win = nil
   for _, win in ipairs(vim.api.nvim_list_wins()) do
     if vim.api.nvim_win_is_valid(win) then
@@ -383,6 +389,27 @@ function fallback_api.open_file(filepath, opts)
     vim.cmd("vsplit " .. vim.fn.fnameescape(fullpath))
   elseif opts.split == "horizontal" or opts.split == "split" or opts.split == true then
     vim.cmd("split " .. vim.fn.fnameescape(fullpath))
+  elseif opts.wait and prev_is_term and not target_win then
+    local buf = vim.fn.bufadd(fullpath)
+    vim.fn.bufload(buf)
+    local cols = vim.o.columns
+    local lines = vim.o.lines - vim.o.cmdheight
+    local width = math.max(54, math.floor(cols * 0.7))
+    local height = math.max(12, math.floor(lines * 0.5))
+    local win = vim.api.nvim_open_win(buf, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.floor((lines - height) / 2),
+      col = math.floor((cols - width) / 2),
+      style = "minimal",
+      border = "rounded",
+      title = " 󰚩 Edit in Neovim (:wq to save & return | :q! to cancel) ",
+      title_pos = "center",
+    })
+    vim.wo[win].wrap = true
+    vim.wo[win].linebreak = true
+    vim.wo[win].number = true
   else
     if target_win and vim.api.nvim_win_is_valid(target_win) then
       vim.api.nvim_set_current_win(target_win)
@@ -398,6 +425,25 @@ function fallback_api.open_file(filepath, opts)
     local max_lines = vim.api.nvim_buf_line_count(cur_buf)
     line = math.min(math.max(line, 1), max_lines)
     pcall(vim.api.nvim_win_set_cursor, cur_win, { line, col - 1 })
+  end
+  if opts.wait then
+    vim.bo[cur_buf].bufhidden = "wipe"
+    if prev_win and prev_win ~= cur_win and vim.api.nvim_win_is_valid(prev_win) then
+      vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+        buffer = cur_buf,
+        once = true,
+        callback = function()
+          vim.schedule(function()
+            if vim.api.nvim_win_is_valid(prev_win) then
+              pcall(vim.api.nvim_set_current_win, prev_win)
+              if prev_is_term then
+                pcall(vim.cmd, "startinsert")
+              end
+            end
+          end)
+        end,
+      })
+    end
   end
   return {
     bufnr = cur_buf,

@@ -15,10 +15,12 @@ local SUBCOMMANDS = {
   "send-context",
   "compose",
   "prompt",
+  "prompt-mode",
   "history",
   "broadcast",
   "tray",
   "review",
+  "changes",
   "quickfix",
   "comment",
   "dispatch-comments",
@@ -69,6 +71,15 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.compose(r_opts)
   elseif sub == "prompt" then
     sh.pick_prompt(r_opts)
+  elseif sub == "prompt-mode" then
+    local arg = fargs[2] and fargs[2]:lower() or nil
+    if arg == "nvim" or arg == "on" or arg == "true" then
+      sh.toggle_prompt_mode(true)
+    elseif arg == "terminal" or arg == "off" or arg == "false" then
+      sh.toggle_prompt_mode(false)
+    else
+      sh.toggle_prompt_mode()
+    end
   elseif sub == "history" then
     sh.pick_history()
   elseif sub == "broadcast" then
@@ -91,6 +102,18 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     end
   elseif sub == "review" then
     sh.review()
+  elseif sub == "changes" then
+    local act = fargs[2] and fargs[2]:lower() or "toggle"
+    if act == "on" or act == "enable" then
+      sh.toggle_changes_sidebar(true)
+    elseif act == "off" or act == "disable" then
+      sh.toggle_changes_sidebar(false)
+    elseif act == "refresh" then
+      sh.review_engine.refresh_prompt_changes()
+      require("super_harness.ui.changes_sidebar").render()
+    else
+      sh.changes_sidebar()
+    end
   elseif sub == "quickfix" then
     sh.populate_quickfix(true)
   elseif sub == "comment" then
@@ -156,7 +179,9 @@ end, {
       end
       return { "drawer", "bottom", "float", "tab", "background", "detached" }
     elseif sub == "send-context" then
-      return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "tray" }
+      return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "changes", "tray" }
+    elseif sub == "changes" then
+      return { "toggle", "on", "off", "refresh" }
     elseif sub == "hud" then
       return { "sessions", "tray", "review" }
     elseif sub == "tray" then

@@ -221,17 +221,33 @@ function M.format_payload(adapter, prompt, items)
     return adapter.context_format({ prompt = prompt, items = items or {} })
   end
 
+  local include_filepath = config.options.context.include_filepath ~= false
+  local ref_only_selection = config.options.context.ref_only_for_selection ~= false
   local refs = {}
   local blocks = {}
 
   for _, item in ipairs(items or {}) do
     if item.kind == "file" and item.ref_only and item.rel_path then
       table.insert(refs, M.format_file_ref(adapter, item.rel_path))
-    elseif (item.kind == "selection" or item.kind == "scope") and item.rel_path then
-      local ref = M.format_file_ref(adapter, item.rel_path, item.start_line, item.end_line)
-      if item.content and item.content ~= "" then
-        table.insert(blocks, string.format("%s\n```%s\n%s\n```", ref, item.filetype or "", item.content))
-      else
+    elseif item.kind == "selection" or item.kind == "scope" then
+      local has_path = include_filepath and item.rel_path and item.rel_path ~= "" and item.has_file ~= false
+      local ref = has_path and M.format_file_ref(adapter, item.rel_path, item.start_line, item.end_line) or nil
+      if ref_only_selection and ref then
+        local line_count = item.line_count
+          or ((item.start_line and item.end_line) and math.max(1, item.end_line - item.start_line + 1) or nil)
+        if line_count then
+          local unit = line_count == 1 and "line" or "lines"
+          table.insert(refs, string.format("[Copied %d %s from %s]", line_count, unit, ref))
+        else
+          table.insert(refs, ref)
+        end
+      elseif item.content and item.content ~= "" then
+        if ref then
+          table.insert(blocks, string.format("%s\n```%s\n%s\n```", ref, item.filetype or "", item.content))
+        else
+          table.insert(blocks, string.format("```%s\n%s\n```", item.filetype or "", item.content))
+        end
+      elseif ref then
         table.insert(refs, ref)
       end
     elseif item.text and item.text ~= "" then
