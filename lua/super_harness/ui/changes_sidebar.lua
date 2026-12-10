@@ -271,7 +271,7 @@ function M.render()
   table.insert(lines, "")
   table.insert(lines, " " .. string.rep("─", math.max(16, width - 2)))
   table.insert(lines, " Click/<CR> Diff | e Open")
-  table.insert(lines, " a Accept | r Revert")
+  table.insert(lines, " a Accept | r Revert | U Rewind")
   table.insert(lines, " D Split  | za Fold")
   table.insert(lines, " R Refresh | q Close")
 
@@ -443,7 +443,7 @@ function M.open(opts)
   vim.keymap.set("n", "r", function()
     local e = current_entry()
     if e and e.kind == "file" and e.data then
-      local ok, err = review.revert_file(e.data.abs_path)
+      local ok, err = review.revert_file(e.data.abs_path, nil, e.turn and e.turn.id or nil)
       if ok then
         log.info("Reverted " .. e.data.rel_path)
       else
@@ -452,6 +452,23 @@ function M.open(opts)
       review.refresh_prompt_changes()
       M.render()
     end
+  end, map_opts)
+
+  vim.keymap.set("n", "U", function()
+    local e = current_entry()
+    local turn_id = e and e.turn and e.turn.id or nil
+    local ok, report, turn = review.rewind_turn(turn_id)
+    if ok then
+      log.info(string.format(
+        "Rewound Prompt #%d (%d restored, %d deleted)",
+        turn and turn.id or 0,
+        #(report.restored or {}),
+        #(report.deleted or {})
+      ))
+    else
+      log.warn((report.errors and report.errors[1]) or "No checkpoint to rewind")
+    end
+    M.render()
   end, map_opts)
 
   vim.keymap.set("n", "s", function()

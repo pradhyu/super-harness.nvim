@@ -50,6 +50,9 @@ M.defaults = {
       submit_in_normal_cr = true, -- press <CR> in Normal mode to send prompt
       clear_key = "<C-x>", -- quick clear all prompt text (in addition to Vim motions like ggdG / :Clear)
       history_key = "<C-r>", -- fuzzy-search previous prompts (Telescope/Snacks/select) to recall & edit
+      queue_key = "<C-e>", -- queue follow-up prompt to auto-dispatch when agent finishes current turn
+      save_draft = true, -- preserve unsent draft text if Prompt Composer is closed without sending
+      autocomplete = true, -- live @file/@token and /slash completion popup while typing
     },
     changes_sidebar = {
       enabled = false, -- opt-in: show live side panel of files changed per prompt
@@ -70,6 +73,7 @@ M.defaults = {
       exited = "○",
       tray = "󰆧",
       comment = "",
+      queue = "󰔟",
     },
   },
 
@@ -94,6 +98,12 @@ M.defaults = {
     broadcast = "<leader>ab",
     review_changes = "<leader>ar",
     changes_sidebar = "<leader>ag",
+    rewind = "<leader>au",
+    next_hunk = "<leader>a]",
+    prev_hunk = "<leader>a[",
+    accept_hunk = "<leader>ay",
+    revert_hunk = "<leader>aU",
+    preview_hunk = "<leader>av",
     add_comment = "<leader>ac",
     dispatch_comments = "<leader>aC",
     slash_commands = "<leader>a/",
@@ -129,11 +139,19 @@ M.defaults = {
     conflict_action = "diff", -- "diff" | "ask" | "keep_buffer"
   },
 
+  -- Review, checkpoints & inline extmarks
+  review = {
+    inline_hunks = true, -- show subtle gutter signs & virtual badge for agent-edited hunks
+    inline_comments = true, -- render queued review comments inline as virtual lines & signs
+    checkpoints = true, -- capture git shadow-tree checkpoint before each prompt turn for instant rewind
+  },
+
   -- Session & telemetry behavior
   session = {
     idle_threshold_ms = 2500,
     auto_submit = true,
     start_in_project_root = true,
+    queue_when_busy = false, -- when true, sending while agent is thinking/executing auto-queues the prompt
   },
 
   -- Bidirectional RPC & built-in nvim-cli (formerly harness-use-neovim)

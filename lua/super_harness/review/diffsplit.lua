@@ -9,11 +9,10 @@ M._buf = nil
 M._win = nil
 M._line_map = {}
 
---- Open a side-by-side diffsplit comparing pre-turn baseline (HEAD/snapshot) vs agent's disk file
+--- Open a side-by-side diffsplit comparing pre-turn baseline (left, read-only) vs real editable file (right)
 ---@param file_entry table
 function M.open_file_diff(file_entry)
   local baseline = review.get_baseline_lines(file_entry.abs_path)
-  local current = vim.fn.filereadable(file_entry.abs_path) == 1 and vim.fn.readfile(file_entry.abs_path) or {}
 
   vim.cmd("tabnew")
   local left = vim.api.nvim_get_current_buf()
@@ -22,19 +21,29 @@ function M.open_file_diff(file_entry)
   vim.bo[left].swapfile = false
   vim.api.nvim_buf_set_lines(left, 0, -1, false, baseline)
   pcall(vim.api.nvim_buf_set_name, left, "super_harness://baseline/" .. file_entry.rel_path)
+  local ft = vim.filetype and vim.filetype.match and vim.filetype.match({ filename = file_entry.abs_path })
+  if ft and ft ~= "" then
+    vim.bo[left].filetype = ft
+  end
+  vim.bo[left].modifiable = false
 
   vim.cmd("vsplit")
-  local right = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_win_set_buf(0, right)
-  vim.bo[right].buftype = "nofile"
-  vim.bo[right].bufhidden = "wipe"
-  vim.bo[right].swapfile = false
-  vim.api.nvim_buf_set_lines(right, 0, -1, false, current)
-  pcall(vim.api.nvim_buf_set_name, right, "super_harness://agent/" .. file_entry.rel_path)
+  local right
+  if file_entry.abs_path and vim.fn.filereadable(file_entry.abs_path) == 1 then
+    vim.cmd("edit " .. vim.fn.fnameescape(file_entry.abs_path))
+    right = vim.api.nvim_get_current_buf()
+  else
+    right = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_win_set_buf(0, right)
+    vim.bo[right].buftype = "nofile"
+    vim.bo[right].bufhidden = "wipe"
+    vim.bo[right].swapfile = false
+    pcall(vim.api.nvim_buf_set_name, right, "super_harness://agent/" .. file_entry.rel_path)
+  end
 
   vim.cmd("windo diffthis")
 
-  -- One-key review actions inside diff tab
+  -- One-key review actions inside diff tab (including hunk-level ga/gr on the real buffer)
   for _, b in ipairs({ left, right }) do
     local opts = { buffer = b, silent = true }
     vim.keymap.set("n", "q", "<cmd>tabclose<cr>", opts)
@@ -50,6 +59,19 @@ function M.open_file_diff(file_entry)
         pcall(vim.cmd, "tabclose")
       else
         log.warn(err or "Revert failed")
+      end
+    end, opts)
+    vim.keymap.set("n", "ga", function()
+      local ok_in, inline = pcall(require, "super_harness.review.inline")
+      if ok_in and inline.accept_hunk then
+        inline.accept_hunk(right)
+      end
+    end, opts)
+    vim.keymap.set("n", "gr", function()
+      local ok_in, inline = pcall(require, "super_harness.review.inline")
+      if ok_in and inline.revert_hunk then
+        inline.revert_hunk(right)
+        pcall(vim.cmd, "diffupdate")
       end
     end, opts)
     vim.keymap.set("n", "e", function()
@@ -111,7 +133,7 @@ function M.render()
 
   table.insert(lines, "")
   table.insert(lines, "  " .. string.rep("─", 70))
-  table.insert(lines, "  <CR>/e Edit | d Diff | a Accept | r Revert | A AcceptAll | R RevertAll | Q Quickfix | q Close")
+  table.insert(lines, "  <CR>/e Edit | d Diff | a Accept | r Revert | U RewindTurn | A AcceptAll | R RevertAll | Q Quickfix | q Close")
 
   vim.bo[M._buf].modifiable = true
   vim.api.nvim_buf_set_lines(M._buf, 0, -1, false, lines)
@@ -203,6 +225,20 @@ function M.open(on_dispatch_comments)
   vim.keymap.set("n", "R", function()
     local n = review.revert_all()
     log.info("Reverted " .. n .. " file(s)")
+    M.render()
+  end, opts)
+  vim.keymap.set("n", "U", function()
+    local ok, report, turn = review.rewind_turn()
+    if ok then
+      log.info(string.format(
+        "Rewound Prompt #%d (%d restored, %d deleted)",
+        turn and turn.id or 0,
+        #(report.restored or {}),
+        #(report.deleted or {})
+      ))
+    else
+      log.warn((report.errors and report.errors[1]) or "No checkpoint to rewind")
+    end
     M.render()
   end, opts)
   vim.keymap.set("n", "x", function()

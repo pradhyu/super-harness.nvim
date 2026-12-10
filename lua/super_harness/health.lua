@@ -57,6 +57,11 @@ function M.check()
   else
     health.warn("Bundled nvim-cli not found or not executable in plugin bin/ directory")
   end
+  if bin_dir and vim.fn.executable(bin_dir .. "/nvim-mcp") == 1 then
+    health.ok("Bundled nvim-mcp MCP server ready: " .. bin_dir .. "/nvim-mcp")
+  else
+    health.info("Bundled nvim-mcp not found or not executable in plugin bin/ directory")
+  end
 end
 
 return M

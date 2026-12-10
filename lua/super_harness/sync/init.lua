@@ -170,6 +170,22 @@ function M.write_live_context()
   return log.write_json(M.live_context_path, M.get_context_snapshot())
 end
 
+--- Non-blocking live context writer (uses async git branch lookup so BufEnter/CursorHold never stutters)
+function M.write_live_context_async()
+  if not config.options.rpc.enabled or not config.options.rpc.write_live_context then
+    return
+  end
+  local win = M.get_code_win() or vim.api.nvim_get_current_win()
+  local buf = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_buf(win) or vim.api.nvim_get_current_buf()
+  local file = vim.api.nvim_buf_get_name(buf)
+  local root = git.project_root(file ~= "" and file or nil)
+  git.git_branch_async(root, function(branch)
+    local snap = M.get_context_snapshot()
+    snap.git_branch = branch
+    log.write_json(M.live_context_path, snap)
+  end)
+end
+
 function M.flush_modified()
   return reloader.flush_modified()
 end
@@ -178,18 +194,34 @@ function M.check_and_reload()
   return reloader.check_and_reload()
 end
 
+local function on_fs_change(target_dir)
+  reloader.check_and_reload()
+  local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
+  if ok_cs and cs.sync_update then
+    cs.sync_update(target_dir)
+  end
+  local ok_in, inline = pcall(require, "super_harness.review.inline")
+  if ok_in and inline.refresh_all then
+    pcall(inline.refresh_all)
+  end
+end
+
 function M.watch_project(dir)
   if not config.options.sync.fs_watch then
     return false
   end
   local target_dir = dir or git.project_root()
-  return watcher.watch(target_dir, function()
-    reloader.check_and_reload()
-    local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
-    if ok_cs and cs.sync_update then
-      cs.sync_update(target_dir)
-    end
+  local ok = watcher.watch_recursive(target_dir, function()
+    on_fs_change(target_dir)
   end)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and log.is_code_buffer(b) then
+      watcher.watch_buffer(b, function()
+        on_fs_change(target_dir)
+      end)
+    end
+  end
+  return ok
 end
 
 function M.teardown()
@@ -319,22 +351,65 @@ function M.setup()
   vim.api.nvim_create_autocmd("User", {
     group = group,
     pattern = "SuperHarnessIdle",
-    callback = function()
+    callback = function(ev)
       reloader.check_and_reload()
       local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
       if ok_cs and cs.sync_update then
         cs.sync_update()
       end
+      local ok_in, inline = pcall(require, "super_harness.review.inline")
+      if ok_in and inline.refresh_all then
+        pcall(inline.refresh_all)
+      end
+      -- Dispatch next queued prompt (if any) after a brief TUI settle delay
+      local sess_id = ev and ev.data and ev.data.id or nil
+      if sess_id then
+        vim.defer_fn(function()
+          local ok_be, be = pcall(require, "super_harness.backends")
+          if ok_be and be.flush_queue then
+            be.flush_queue(sess_id)
+          end
+        end, 350)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
+    group = group,
+    callback = function(ev)
+      local b = ev.buf
+      if log.is_code_buffer(b) then
+        if config.options.sync.fs_watch then
+          watcher.watch_buffer(b, function(d)
+            on_fs_change(d)
+          end)
+        end
+        local ok_in, inline = pcall(require, "super_harness.review.inline")
+        if ok_in and inline.refresh_buffer then
+          pcall(inline.refresh_buffer, b)
+        end
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("DirChanged", {
+    group = group,
+    callback = function()
+      git.invalidate_cache()
     end,
   })
 
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = group,
-    callback = function()
+    callback = function(ev)
       if log.is_code_buffer(vim.api.nvim_get_current_buf()) then
         local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
         if ok_cs and cs.sync_update then
           cs.sync_update()
+        end
+        local ok_in, inline = pcall(require, "super_harness.review.inline")
+        if ok_in and inline.refresh_buffer then
+          pcall(inline.refresh_buffer, ev.buf)
         end
       end
     end,
@@ -345,7 +420,7 @@ function M.setup()
       group = group,
       callback = function()
         if log.is_code_buffer(vim.api.nvim_get_current_buf()) then
-          M.write_live_context()
+          M.write_live_context_async()
         end
       end,
     })

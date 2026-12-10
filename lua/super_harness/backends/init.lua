@@ -158,9 +158,108 @@ function M.toggle(adapter_name, opts)
   return s
 end
 
+local BUSY_STATES = {
+  thinking = true,
+  executing = true,
+  awaiting_input = true,
+}
+
+--- Enqueue a follow-up prompt on a session to auto-dispatch once it becomes idle
+---@param text string
+---@param opts? { id?: string, context_items?: table[], submit?: boolean, focus?: boolean, record_history?: boolean }
+---@return boolean, integer|string
+function M.enqueue(text, opts)
+  opts = opts or {}
+  local sess = opts.id and state.get(opts.id) or state.get_active()
+  if not sess or sess.state == "exited" then
+    local err
+    sess, err = M.spawn()
+    if not sess then
+      return false, err or "No active session"
+    end
+  end
+
+  local final_text = text or ""
+  if opts.context_items and #opts.context_items > 0 then
+    final_text = adapters.format_payload(sess.adapter, text, opts.context_items)
+  end
+  if vim.trim(final_text) == "" then
+    return false, "Empty payload"
+  end
+
+  sess.prompt_queue = sess.prompt_queue or {}
+  table.insert(sess.prompt_queue, {
+    text = final_text,
+    opts = {
+      id = sess.id,
+      submit = opts.submit,
+      focus = opts.focus,
+      record_history = opts.record_history,
+      bypass_queue = true,
+    },
+    queued_at = os.time(),
+  })
+  return true, #sess.prompt_queue
+end
+
+--- List queued prompts for a session (defaults to active session)
+---@param id? string
+---@return table[]
+function M.list_queue(id)
+  local sess = id and state.get(id) or state.get_active()
+  if not sess or not sess.prompt_queue then
+    return {}
+  end
+  return sess.prompt_queue
+end
+
+--- Clear queued prompts for a session (defaults to active session)
+---@param id? string
+---@return integer cleared
+function M.clear_queue(id)
+  local sess = id and state.get(id) or state.get_active()
+  if not sess or not sess.prompt_queue then
+    return 0
+  end
+  local n = #sess.prompt_queue
+  sess.prompt_queue = {}
+  return n
+end
+
+--- Return total queued prompts across all live sessions
+---@return integer
+function M.total_queued()
+  local total = 0
+  for _, s in ipairs(state.list()) do
+    if s.state ~= "exited" and s.prompt_queue then
+      total = total + #s.prompt_queue
+    end
+  end
+  return total
+end
+
+--- Dispatch the next queued prompt if the session is idle
+---@param id? string
+---@return boolean dispatched
+function M.flush_queue(id)
+  local sess = id and state.get(id) or state.get_active()
+  if not sess or sess.state ~= "idle" or not sess.prompt_queue or #sess.prompt_queue == 0 then
+    return false
+  end
+  local item = table.remove(sess.prompt_queue, 1)
+  if not item or not item.text then
+    return false
+  end
+  local ok = M.send(item.text, item.opts)
+  if ok then
+    log.info(string.format("Dispatched queued prompt to %s (%d remaining)", sess.id, #sess.prompt_queue))
+  end
+  return ok == true
+end
+
 --- Send prompt / context items to active or target session (with pre-prompt flush & baseline)
 ---@param text? string
----@param opts? { id?: string, context_items?: table[], submit?: boolean, focus?: boolean, record_history?: boolean }
+---@param opts? { id?: string, context_items?: table[], submit?: boolean, focus?: boolean, record_history?: boolean, queue?: boolean, bypass_queue?: boolean }
 ---@return boolean, string|nil
 function M.send(text, opts)
   opts = opts or {}
@@ -171,6 +270,15 @@ function M.send(text, opts)
     if not sess then
       return false, err or "No active session"
     end
+  end
+
+  if opts.queue == true or (not opts.bypass_queue and config.options.session.queue_when_busy == true and BUSY_STATES[sess.state]) then
+    local ok_q, pos_or_err = M.enqueue(text, vim.tbl_extend("force", opts, { id = sess.id }))
+    if ok_q then
+      log.info(string.format("Prompt queued for %s (#%d in queue)", sess.id, pos_or_err))
+      return true, nil
+    end
+    return false, tostring(pos_or_err)
   end
 
   local final_text = text or ""

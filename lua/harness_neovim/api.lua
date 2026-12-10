@@ -720,6 +720,212 @@ function M.format_buffer(bufnr)
   return true
 end
 
+local LSP_SYMBOL_KINDS = {
+  [1] = "File", [2] = "Module", [3] = "Namespace", [4] = "Package", [5] = "Class",
+  [6] = "Method", [7] = "Property", [8] = "Field", [9] = "Constructor", [10] = "Enum",
+  [11] = "Interface", [12] = "Function", [13] = "Variable", [14] = "Constant",
+  [15] = "String", [16] = "Number", [17] = "Boolean", [18] = "Array", [19] = "Object",
+  [20] = "Key", [21] = "Null", [22] = "EnumMember", [23] = "Struct", [24] = "Event",
+  [25] = "Operator", [26] = "TypeParameter",
+}
+
+local function resolve_lsp_target(opts)
+  opts = opts or {}
+  local b
+  if opts.file and opts.file ~= "" then
+    local full = vim.fn.fnamemodify(opts.file, ":p")
+    local existing = vim.fn.bufnr(full)
+    if existing ~= -1 and vim.api.nvim_buf_is_valid(existing) then
+      b = existing
+      if not vim.api.nvim_buf_is_loaded(b) then
+        pcall(vim.fn.bufload, b)
+      end
+    else
+      b = vim.fn.bufadd(full)
+      pcall(vim.fn.bufload, b)
+    end
+  else
+    b = utils.resolve_bufnr(opts.bufnr)
+  end
+
+  local line = tonumber(opts.line)
+  local col = tonumber(opts.col)
+  if not line or not col then
+    local win = vim.fn.bufwinid(b)
+    if win ~= -1 and vim.api.nvim_win_is_valid(win) then
+      local cur = vim.api.nvim_win_get_cursor(win)
+      line = line or cur[1]
+      col = col or (cur[2] + 1)
+    else
+      line = line or 1
+      col = col or 1
+    end
+  end
+
+  return b, math.max(0, line - 1), math.max(0, col - 1)
+end
+
+local function normalize_lsp_location(loc)
+  if type(loc) ~= "table" then
+    return nil
+  end
+  local uri = loc.uri or loc.targetUri
+  local range = loc.range or loc.targetSelectionRange or loc.targetRange
+  if not uri or not range or not range.start then
+    return nil
+  end
+  local file = vim.uri_to_fname(uri)
+  local lnum = (range.start.line or 0) + 1
+  local col = (range.start.character or 0) + 1
+  local end_lnum = (range["end"] and range["end"].line or range.start.line or 0) + 1
+  local end_col = (range["end"] and range["end"].character or range.start.character or 0) + 1
+
+  local preview = ""
+  if file ~= "" and vim.fn.filereadable(file) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, file, "", lnum)
+    if ok and lines and lines[lnum] then
+      preview = vim.trim(lines[lnum])
+    end
+  end
+
+  return {
+    file = file,
+    line = lnum,
+    col = col,
+    end_line = end_lnum,
+    end_col = end_col,
+    preview = preview,
+  }
+end
+
+local function collect_locations_from_responses(responses)
+  local locations = {}
+  local seen = {}
+  for _, resp in pairs(responses or {}) do
+    local res = resp and resp.result
+    if type(res) == "table" then
+      local list = (res.uri or res.targetUri) and { res } or res
+      for _, item in ipairs(list) do
+        local norm = normalize_lsp_location(item)
+        if norm then
+          local k = string.format("%s:%d:%d", norm.file, norm.line, norm.col)
+          if not seen[k] then
+            seen[k] = true
+            table.insert(locations, norm)
+          end
+        end
+      end
+    end
+  end
+  return locations
+end
+
+local function make_position_params(buf, line0, col0)
+  return {
+    textDocument = vim.lsp.util.make_text_document_params(buf),
+    position = { line = line0, character = col0 },
+  }
+end
+
+--- Query LSP go-to-definition at file/buffer + 1-indexed line/col
+---@param opts? { file?: string, bufnr?: any, line?: integer, col?: integer, timeout_ms?: integer }
+---@return { locations: table[], count: integer }
+function M.lsp_definition(opts)
+  opts = opts or {}
+  local buf, line0, col0 = resolve_lsp_target(opts)
+  local params = make_position_params(buf, line0, col0)
+  local responses = vim.lsp.buf_request_sync(buf, "textDocument/definition", params, opts.timeout_ms or 2500)
+  local locations = collect_locations_from_responses(responses)
+  return { locations = locations, count = #locations }
+end
+
+--- Query LSP references at file/buffer + 1-indexed line/col
+---@param opts? { file?: string, bufnr?: any, line?: integer, col?: integer, include_declaration?: boolean, timeout_ms?: integer }
+---@return { locations: table[], count: integer }
+function M.lsp_references(opts)
+  opts = opts or {}
+  local buf, line0, col0 = resolve_lsp_target(opts)
+  local params = make_position_params(buf, line0, col0)
+  params.context = { includeDeclaration = opts.include_declaration ~= false }
+  local responses = vim.lsp.buf_request_sync(buf, "textDocument/references", params, opts.timeout_ms or 3000)
+  local locations = collect_locations_from_responses(responses)
+  return { locations = locations, count = #locations }
+end
+
+--- Query LSP hover documentation & type signature at file/buffer + 1-indexed line/col
+---@param opts? { file?: string, bufnr?: any, line?: integer, col?: integer, timeout_ms?: integer }
+---@return { markdown: string, contents: string[] }
+function M.lsp_hover(opts)
+  opts = opts or {}
+  local buf, line0, col0 = resolve_lsp_target(opts)
+  local params = make_position_params(buf, line0, col0)
+  local responses = vim.lsp.buf_request_sync(buf, "textDocument/hover", params, opts.timeout_ms or 2500)
+  local lines = {}
+  for _, resp in pairs(responses or {}) do
+    local res = resp and resp.result
+    if res and res.contents then
+      local ok, md = pcall(vim.lsp.util.convert_input_to_markdown_lines, res.contents)
+      if ok and type(md) == "table" then
+        for _, l in ipairs(md) do
+          table.insert(lines, l)
+        end
+      end
+    end
+  end
+  return { markdown = table.concat(lines, "\n"), contents = lines }
+end
+
+local function flatten_doc_symbols(items, file, parent, out)
+  for _, sym in ipairs(items or {}) do
+    if type(sym) == "table" and sym.name then
+      local range = sym.selectionRange or sym.range or (sym.location and sym.location.range)
+      local sym_file = (sym.location and sym.location.uri and vim.uri_to_fname(sym.location.uri)) or file
+      local lnum = range and range.start and (range.start.line + 1) or 1
+      local end_lnum = range and range["end"] and (range["end"].line + 1) or lnum
+      table.insert(out, {
+        name = sym.name,
+        parent = parent or "",
+        kind = LSP_SYMBOL_KINDS[sym.kind] or tostring(sym.kind or ""),
+        file = sym_file,
+        line = lnum,
+        end_line = end_lnum,
+      })
+      if type(sym.children) == "table" and #sym.children > 0 then
+        flatten_doc_symbols(sym.children, sym_file, sym.name, out)
+      end
+    end
+  end
+end
+
+--- Query LSP document symbols (or workspace/symbol when opts.query is provided)
+---@param opts? { file?: string, bufnr?: any, query?: string, timeout_ms?: integer }
+---@return { symbols: table[], count: integer }
+function M.lsp_symbols(opts)
+  opts = opts or {}
+  local buf = resolve_lsp_target(opts)
+  local file = vim.api.nvim_buf_get_name(buf)
+  local symbols = {}
+
+  if opts.query and opts.query ~= "" then
+    local responses = vim.lsp.buf_request_sync(buf, "workspace/symbol", { query = opts.query }, opts.timeout_ms or 3000)
+    for _, resp in pairs(responses or {}) do
+      if resp and type(resp.result) == "table" then
+        flatten_doc_symbols(resp.result, file, "", symbols)
+      end
+    end
+  else
+    local params = { textDocument = vim.lsp.util.make_text_document_params(buf) }
+    local responses = vim.lsp.buf_request_sync(buf, "textDocument/documentSymbol", params, opts.timeout_ms or 2500)
+    for _, resp in pairs(responses or {}) do
+      if resp and type(resp.result) == "table" then
+        flatten_doc_symbols(resp.result, file, "", symbols)
+      end
+    end
+  end
+
+  return { symbols = symbols, count = #symbols }
+end
+
 --------------------------------------------------------------------------------
 -- 6. Quickfix & Location List
 --------------------------------------------------------------------------------

@@ -10,6 +10,7 @@ TESTS=(
   "tests/test_context_spec.lua"
   "tests/test_sync_review_spec.lua"
   "tests/test_backends_ui_spec.lua"
+  "tests/test_nextgen_spec.lua"
 )
 
 echo "=============================================="

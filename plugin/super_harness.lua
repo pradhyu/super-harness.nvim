@@ -17,12 +17,22 @@ local SUBCOMMANDS = {
   "prompt",
   "prompt-mode",
   "history",
+  "queue",
   "broadcast",
   "tray",
   "review",
+  "rewind",
+  "checkpoints",
+  "next-hunk",
+  "prev-hunk",
+  "accept-hunk",
+  "revert-hunk",
+  "preview-hunk",
   "changes",
   "quickfix",
   "comment",
+  "delete-comment",
+  "clear-comments",
   "dispatch-comments",
   "sessions",
   "pick",
@@ -82,6 +92,31 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     end
   elseif sub == "history" then
     sh.pick_history()
+  elseif sub == "queue" then
+    local act = fargs[2] and fargs[2]:lower() or ""
+    if act == "clear" then
+      local n = sh.clear_queue()
+      log.info(string.format("Cleared %d queued prompt(s).", n))
+    elseif act == "list" or act == "" then
+      local q = sh.list_queue()
+      if #q == 0 then
+        log.info("Prompt queue is empty.")
+      else
+        local out = { string.format("Queued Prompts (%d):", #q) }
+        for i, item in ipairs(q) do
+          table.insert(out, string.format("  %d. %s", i, log.truncate((item.text or ""):gsub("\r?\n", " "), 72)))
+        end
+        log.info(table.concat(out, "\n"))
+      end
+    else
+      local text = table.concat(vim.list_slice(fargs, 2), " ")
+      local ok, pos_or_err = sh.enqueue(text, {})
+      if ok then
+        log.info(string.format("Prompt queued (#%d).", pos_or_err))
+      else
+        log.error(tostring(pos_or_err))
+      end
+    end
   elseif sub == "broadcast" then
     local text = table.concat(vim.list_slice(fargs, 2), " ")
     if text ~= "" then
@@ -102,6 +137,27 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     end
   elseif sub == "review" then
     sh.review()
+  elseif sub == "rewind" then
+    local tid = tonumber(fargs[2])
+    if tid then
+      sh.rewind(tid)
+    elseif fargs[2] == "latest" then
+      sh.rewind()
+    else
+      sh.pick_checkpoint()
+    end
+  elseif sub == "checkpoints" then
+    sh.pick_checkpoint()
+  elseif sub == "next-hunk" then
+    sh.next_hunk()
+  elseif sub == "prev-hunk" then
+    sh.prev_hunk()
+  elseif sub == "accept-hunk" then
+    sh.accept_hunk()
+  elseif sub == "revert-hunk" then
+    sh.revert_hunk()
+  elseif sub == "preview-hunk" then
+    sh.preview_hunk()
   elseif sub == "changes" then
     local act = fargs[2] and fargs[2]:lower() or "toggle"
     if act == "on" or act == "enable" then
@@ -118,6 +174,10 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.populate_quickfix(true)
   elseif sub == "comment" then
     sh.add_comment(r_opts)
+  elseif sub == "delete-comment" then
+    sh.delete_comment()
+  elseif sub == "clear-comments" then
+    sh.clear_comments()
   elseif sub == "dispatch-comments" then
     sh.dispatch_comments()
   elseif sub == "sessions" or sub == "session" then
@@ -182,6 +242,14 @@ end, {
       return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "changes", "tray" }
     elseif sub == "changes" then
       return { "toggle", "on", "off", "refresh" }
+    elseif sub == "queue" then
+      return { "list", "clear" }
+    elseif sub == "rewind" then
+      local ids = { "latest" }
+      for _, t in ipairs(sh.review_engine.get_prompt_turns()) do
+        table.insert(ids, tostring(t.id))
+      end
+      return ids
     elseif sub == "hud" then
       return { "sessions", "tray", "review" }
     elseif sub == "tray" then
@@ -196,6 +264,7 @@ end, {
   desc = "SuperHarness command router: :SuperHarness [toggle|open|send|send-context|review|sessions|hud|kill|reload]",
 })
 
-vim.api.nvim_create_user_command("SuperHarnessReload", function()
-  sh.reload()
-end, { desc = "Hot-reload super-harness.nvim without restarting Neovim" })
+vim.api.nvim_create_user_command("SuperHarnessReload", function(cmd_opts)
+  local keep = (cmd_opts.args or ""):lower() == "keep"
+  sh.reload({ keep_sessions = keep })
+end, { nargs = "?", desc = "Hot-reload super-harness.nvim without restarting Neovim (pass 'keep' to preserve live sessions)" })

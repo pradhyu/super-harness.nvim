@@ -6,6 +6,7 @@ local backends = require("super_harness.backends")
 local context = require("super_harness.context")
 local sync = require("super_harness.sync")
 local review = require("super_harness.review")
+local inline = require("super_harness.review.inline")
 local diffsplit = require("super_harness.review.diffsplit")
 local quickfix = require("super_harness.review.quickfix")
 local picker = require("super_harness.ui.picker")
@@ -47,17 +48,36 @@ function M.setup(opts)
 end
 
 --- Hot-reload super-harness.nvim cleanly without restarting Neovim (:SuperHarnessReload)
-function M.reload()
+---@param opts? { keep_sessions?: boolean }
+function M.reload(opts)
+  opts = opts or {}
+  local keep_sessions = opts.keep_sessions == true
   local saved_opts = M._last_opts
-  pcall(backends.kill_all)
+
+  local saved_state = nil
+  if keep_sessions then
+    saved_state = {
+      sessions = state.sessions,
+      order = state.order,
+      active_id = state.active_id,
+      last_code_win = state.last_code_win,
+      counters = state._counters,
+    }
+  else
+    pcall(backends.kill_all)
+  end
+
   pcall(sync.teardown)
   pcall(hud.close)
   pcall(transcript.close)
   pcall(approval.close)
   pcall(changes_sidebar.close)
-  pcall(input.close)
+  pcall(input.close, { keep_draft = false })
   pcall(diffsplit.close)
-  state.reset()
+  pcall(inline.clear_all)
+  if not keep_sessions then
+    state.reset()
+  end
 
   for name, _ in pairs(package.loaded) do
     if
@@ -74,7 +94,29 @@ function M.reload()
 
   local fresh = require("super_harness")
   fresh.setup(saved_opts)
-  log.info("super-harness.nvim reloaded cleanly.")
+
+  if saved_state then
+    fresh.state.sessions = saved_state.sessions or {}
+    fresh.state.order = saved_state.order or {}
+    fresh.state.active_id = saved_state.active_id
+    fresh.state.last_code_win = saved_state.last_code_win
+    fresh.state._counters = saved_state.counters or {}
+    local fresh_win = require("super_harness.ui.window")
+    for _, s in pairs(fresh.state.sessions) do
+      if s and s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr) then
+        pcall(fresh_win.attach_term_keymaps, s)
+      end
+      if s and s.cwd then
+        pcall(fresh.sync.watch_project, s.cwd)
+      end
+    end
+  end
+
+  -- Re-register :SuperHarness commands so new subcommands/completions take effect immediately
+  vim.g.loaded_super_harness = nil
+  pcall(vim.cmd, "runtime plugin/super_harness.lua")
+
+  log.info(keep_sessions and "super-harness.nvim reloaded cleanly (active sessions preserved)." or "super-harness.nvim reloaded cleanly.")
   return fresh
 end
 
@@ -143,6 +185,18 @@ end
 
 function M.send(text, opts)
   return backends.send(text, opts)
+end
+
+function M.enqueue(text, opts)
+  return backends.enqueue(text, opts)
+end
+
+function M.list_queue(id)
+  return backends.list_queue(id)
+end
+
+function M.clear_queue(id)
+  return backends.clear_queue(id)
 end
 
 function M.send_context(kind, opts)
@@ -263,6 +317,49 @@ function M.review()
   end)
 end
 
+function M.rewind(turn_id)
+  local ok, report, turn = review.rewind_turn(turn_id)
+  if ok then
+    log.info(string.format(
+      "Rewound to before Prompt #%d (%d restored, %d deleted)",
+      turn and turn.id or 0,
+      #(report.restored or {}),
+      #(report.deleted or {})
+    ))
+    local ok_cs, cs = pcall(require, "super_harness.ui.changes_sidebar")
+    if ok_cs and cs.is_open and cs.is_open() then
+      cs.render()
+    end
+  else
+    log.warn((report.errors and report.errors[1]) or "No checkpoint available to rewind.")
+  end
+  return ok, report
+end
+
+function M.pick_checkpoint()
+  return picker.pick_checkpoint()
+end
+
+function M.next_hunk(bufnr)
+  return inline.next_hunk(bufnr)
+end
+
+function M.prev_hunk(bufnr)
+  return inline.prev_hunk(bufnr)
+end
+
+function M.accept_hunk(bufnr, line)
+  return inline.accept_hunk(bufnr, line)
+end
+
+function M.revert_hunk(bufnr, line)
+  return inline.revert_hunk(bufnr, line)
+end
+
+function M.preview_hunk(bufnr, line)
+  return inline.preview_hunk(bufnr, line)
+end
+
 function M.changes_sidebar(opts)
   return changes_sidebar.toggle(opts)
 end
@@ -334,6 +431,23 @@ function M.dispatch_comments()
     review.clear_comments()
   end
   return ok
+end
+
+function M.delete_comment(bufnr, line)
+  local n = review.remove_comment_at(bufnr, line)
+  if n > 0 then
+    log.info(string.format("Removed %d review comment(s) at cursor.", n))
+  else
+    log.info("No review comment on this line.")
+  end
+  return n
+end
+
+function M.clear_comments()
+  local n = #review.list_comments()
+  review.clear_comments()
+  log.info(string.format("Cleared %d queued review comment(s).", n))
+  return n
 end
 
 function M.hud(tab)

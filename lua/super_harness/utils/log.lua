@@ -141,17 +141,21 @@ end
 
 --- Run a synchronous system command safely
 ---@param cmd string[]
----@param opts? { cwd?: string, timeout?: integer }
+---@param opts? { cwd?: string, timeout?: integer, env?: table<string, string>, text?: boolean }
 ---@return string stdout, integer code
 function M.system(cmd, opts)
   opts = opts or {}
   if vim.system then
+    local sys_opts = {
+      text = opts.text ~= false,
+      cwd = opts.cwd,
+      timeout = opts.timeout or 4000,
+    }
+    if opts.env then
+      sys_opts.env = opts.env
+    end
     local ok, obj = pcall(function()
-      return vim.system(cmd, {
-        text = true,
-        cwd = opts.cwd,
-        timeout = opts.timeout or 4000,
-      }):wait()
+      return vim.system(cmd, sys_opts):wait()
     end)
     if ok and obj then
       return obj.stdout or "", obj.code or 1
@@ -160,6 +164,38 @@ function M.system(cmd, opts)
   end
   local out = vim.fn.system(cmd)
   return out or "", vim.v.shell_error
+end
+
+--- Run an asynchronous system command safely (falls back to sync if vim.system is unavailable)
+---@param cmd string[]
+---@param opts? { cwd?: string, timeout?: integer, env?: table<string, string>, text?: boolean }
+---@param cb fun(stdout: string, code: integer)
+function M.system_async(cmd, opts, cb)
+  opts = opts or {}
+  if vim.system then
+    local sys_opts = {
+      text = opts.text ~= false,
+      cwd = opts.cwd,
+      timeout = opts.timeout or 4000,
+    }
+    if opts.env then
+      sys_opts.env = opts.env
+    end
+    local ok = pcall(vim.system, cmd, sys_opts, function(obj)
+      local out = (obj and obj.stdout) or ""
+      local code = (obj and obj.code) or 1
+      vim.schedule(function()
+        pcall(cb, out, code)
+      end)
+    end)
+    if ok then
+      return
+    end
+  end
+  local out, code = M.system(cmd, opts)
+  vim.schedule(function()
+    pcall(cb, out, code)
+  end)
 end
 
 --- Ensure parent directory exists safely

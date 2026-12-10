@@ -257,4 +257,63 @@ function M.pick_slash()
   })
 end
 
+function M.pick_checkpoint()
+  local review = require("super_harness.review")
+  local turns = review.get_prompt_turns()
+  local list = {}
+  for i = #turns, 1, -1 do
+    local t = turns[i]
+    if t and t.checkpoint then
+      table.insert(list, t)
+    end
+  end
+  if #list == 0 then
+    log.info("No prompt checkpoints recorded yet.")
+    return false
+  end
+
+  M.select({
+    title = "SuperHarness: Rewind to Pre-Prompt Checkpoint",
+    items = list,
+    format_item = function(t)
+      local age = log.format_duration(math.max(0, os.time() - (t.started_at or os.time())))
+      local files_n = #(t.files or {})
+      local preview = log.truncate((t.prompt or ""):gsub("\r?\n", " "), 52)
+      return string.format("Prompt #%d  (%s ago, %d file%s)  %s", t.id, age, files_n, files_n == 1 and "" or "s", preview)
+    end,
+    preview_item = function(t)
+      local out = {
+        string.format("Prompt #%d (%s)", t.id, t.adapter or "agent"),
+        string.rep("─", 50),
+        t.prompt or "",
+        "",
+        "Files touched:",
+      }
+      for _, f in ipairs(t.files or {}) do
+        table.insert(out, string.format("  [%s] %s (+%d -%d)", f.status or "M", f.rel_path, f.added or 0, f.deleted or 0))
+      end
+      if #(t.files or {}) == 0 then
+        table.insert(out, "  (none recorded)")
+      end
+      return table.concat(out, "\n")
+    end,
+    preview_title = "Checkpoint Details",
+    preview_ft = "markdown",
+    on_select = function(t)
+      local ok, report = review.rewind_turn(t.id)
+      if ok then
+        log.info(string.format(
+          "Rewound to before Prompt #%d (%d restored, %d deleted)",
+          t.id,
+          #(report.restored or {}),
+          #(report.deleted or {})
+        ))
+      else
+        log.warn((report.errors and report.errors[1]) or "Rewind failed")
+      end
+    end,
+  })
+  return true
+end
+
 return M

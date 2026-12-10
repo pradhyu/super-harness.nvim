@@ -1,0 +1,378 @@
+#!/usr/bin/env -S nvim -l
+-- Zero-dependency Model Context Protocol (MCP) stdio server for super-harness.nvim.
+-- Bridges MCP-capable AI CLI agents (Claude Code, Antigravity, Goose, Codex, Cursor, etc.)
+-- directly to the live host Neovim instance over $NVIM / $SUPER_HARNESS_SOCKET RPC.
+
+local PROTOCOL_VERSION = "2024-11-05"
+local SERVER_NAME = "super-harness-neovim"
+local SERVER_VERSION = "1.0.0"
+
+local uv = vim.uv or vim.loop
+
+local function log_err(msg)
+  io.stderr:write("[nvim-mcp] " .. tostring(msg) .. "\n")
+  io.stderr:flush()
+end
+
+--- Parse CLI flag --server <socket>
+local specified_server = nil
+for i = 1, #_G.arg do
+  local a = _G.arg[i]
+  if a == "--server" or a == "-s" then
+    specified_server = _G.arg[i + 1]
+  elseif a:sub(1, 9) == "--server=" then
+    specified_server = a:sub(10)
+  end
+end
+
+local function find_socket()
+  if specified_server and specified_server ~= "" then
+    return specified_server
+  end
+  if vim.env.NVIM and vim.env.NVIM ~= "" then
+    return vim.env.NVIM
+  end
+  if vim.env.SUPER_HARNESS_SOCKET and vim.env.SUPER_HARNESS_SOCKET ~= "" then
+    return vim.env.SUPER_HARNESS_SOCKET
+  end
+  if vim.env.NVIM_LISTEN_ADDRESS and vim.env.NVIM_LISTEN_ADDRESS ~= "" then
+    return vim.env.NVIM_LISTEN_ADDRESS
+  end
+  for _, dir in ipairs({ "/tmp", vim.env.XDG_RUNTIME_DIR }) do
+    if dir and vim.fn.isdirectory(dir) == 1 then
+      local matches = vim.fn.globpath(dir, "nvim*/*", true, true)
+      for _, p in ipairs(matches) do
+        local st = uv and uv.fs_stat and uv.fs_stat(p)
+        if st and st.type == "socket" then
+          return p
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local rpc_chan = nil
+
+local function ensure_rpc()
+  if rpc_chan and rpc_chan > 0 then
+    local ok = pcall(vim.fn.rpcrequest, rpc_chan, "nvim_get_mode")
+    if ok then
+      return rpc_chan, nil
+    end
+    pcall(vim.fn.chanclose, rpc_chan)
+    rpc_chan = nil
+  end
+
+  local sock = find_socket()
+  if not sock or sock == "" then
+    return nil, "No Neovim RPC socket found ($NVIM / $SUPER_HARNESS_SOCKET not set)"
+  end
+  local ok, chan = pcall(vim.fn.sockconnect, "pipe", sock, { rpc = true })
+  if not ok or not chan or chan <= 0 then
+    return nil, "Failed to connect to Neovim socket: " .. tostring(sock)
+  end
+  rpc_chan = chan
+  return rpc_chan, nil
+end
+
+local function call_nvim_api(method, args)
+  local chan, err = ensure_rpc()
+  if not chan then
+    return nil, err
+  end
+  local lua_code = [[
+    local method, args = ...
+    local ok, hn = pcall(require, "harness_neovim")
+    if ok and hn.api and type(hn.api[method]) == "function" then
+      return { ok = true, result = hn.api[method](unpack(args or {})) }
+    end
+    return { ok = false, error = "harness_neovim.api." .. tostring(method) .. " not available in host Neovim" }
+  ]]
+  local ok, resp = pcall(vim.fn.rpcrequest, chan, "nvim_exec_lua", lua_code, { method, args or {} })
+  if not ok then
+    pcall(vim.fn.chanclose, rpc_chan)
+    rpc_chan = nil
+    return nil, "RPC call failed: " .. tostring(resp)
+  end
+  if type(resp) == "table" and resp.ok == false then
+    return nil, tostring(resp.error or "Unknown Neovim API error")
+  end
+  return type(resp) == "table" and resp.result or resp, nil
+end
+
+local TOOLS = {
+  {
+    name = "neovim_get_state",
+    description = "Get active Neovim editor state (current file, cursor position, cwd, mode, buffer/window counts).",
+    inputSchema = { type = "object", properties = vim.empty_dict() },
+  },
+  {
+    name = "neovim_list_buffers",
+    description = "List all open buffers in Neovim with file paths, modified flags, filetypes, and line counts.",
+    inputSchema = { type = "object", properties = vim.empty_dict() },
+  },
+  {
+    name = "neovim_get_buffer",
+    description = "Read lines from an open Neovim buffer (including unsaved edits not yet on disk).",
+    inputSchema = {
+      type = "object",
+      properties = {
+        bufnr = { description = "Buffer number or file path (omit for current buffer)" },
+        start_line = { type = "integer", description = "1-indexed start line (default 1)" },
+        end_line = { type = "integer", description = "1-indexed end line (-1 for end)" },
+      },
+    },
+  },
+  {
+    name = "neovim_get_selection",
+    description = "Get the user's current or most recent visual selection text and line/col range in Neovim.",
+    inputSchema = { type = "object", properties = vim.empty_dict() },
+  },
+  {
+    name = "neovim_get_diagnostics",
+    description = "Get LSP diagnostics (errors, warnings, hints) for a specific buffer or the entire workspace.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        bufnr = { description = "Optional buffer number or filename; omit for all workspace diagnostics" },
+      },
+    },
+  },
+  {
+    name = "neovim_open_file",
+    description = "Open a file in the user's Neovim editor window and optionally jump to a specific line and column.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "Path to the file to open" },
+        line = { type = "integer", description = "1-indexed line number" },
+        col = { type = "integer", description = "1-indexed column number" },
+        split = { type = "string", description = "Optional split mode: none, horizontal, vertical, tab" },
+      },
+      required = { "file" },
+    },
+  },
+  {
+    name = "neovim_notify",
+    description = "Display a toast notification inside Neovim.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        message = { type = "string", description = "Notification message" },
+        level = { type = "string", description = "info | warn | error | debug" },
+      },
+      required = { "message" },
+    },
+  },
+  {
+    name = "neovim_lsp_definition",
+    description = "Query Neovim's attached LSP for go-to-definition at a file/buffer line and column.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "File path (omit for current buffer)" },
+        line = { type = "integer", description = "1-indexed line number" },
+        col = { type = "integer", description = "1-indexed column number" },
+      },
+    },
+  },
+  {
+    name = "neovim_lsp_references",
+    description = "Query Neovim's attached LSP for all semantic references to the symbol at file:line:col.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "File path (omit for current buffer)" },
+        line = { type = "integer", description = "1-indexed line number" },
+        col = { type = "integer", description = "1-indexed column number" },
+        include_declaration = { type = "boolean", description = "Include symbol declaration (default true)" },
+      },
+    },
+  },
+  {
+    name = "neovim_lsp_hover",
+    description = "Query Neovim's attached LSP for hover type signature and documentation at file:line:col.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "File path (omit for current buffer)" },
+        line = { type = "integer", description = "1-indexed line number" },
+        col = { type = "integer", description = "1-indexed column number" },
+      },
+    },
+  },
+  {
+    name = "neovim_lsp_symbols",
+    description = "Query Neovim's attached LSP for document outline symbols (or workspace symbols when query is set).",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "File path (omit for current buffer)" },
+        query = { type = "string", description = "Optional workspace symbol search query" },
+      },
+    },
+  },
+}
+
+local function dispatch_tool(name, args)
+  args = type(args) == "table" and args or {}
+  if name == "neovim_get_state" then
+    return call_nvim_api("get_state", {})
+  elseif name == "neovim_list_buffers" then
+    return call_nvim_api("list_buffers", {})
+  elseif name == "neovim_get_buffer" then
+    return call_nvim_api("get_buffer", { args.bufnr, args.start_line, args.end_line })
+  elseif name == "neovim_get_selection" then
+    return call_nvim_api("get_selection", {})
+  elseif name == "neovim_get_diagnostics" then
+    return call_nvim_api("get_diagnostics", { { bufnr = args.bufnr } })
+  elseif name == "neovim_open_file" then
+    if not args.file or args.file == "" then
+      return nil, "Missing required argument: file"
+    end
+    return call_nvim_api("open_file", {
+      args.file,
+      { line = args.line, col = args.col, split = args.split },
+    })
+  elseif name == "neovim_notify" then
+    return call_nvim_api("notify", { args.message or "", args.level or "info", { title = "SuperHarness MCP" } })
+  elseif name == "neovim_lsp_definition" then
+    return call_nvim_api("lsp_definition", { args })
+  elseif name == "neovim_lsp_references" then
+    return call_nvim_api("lsp_references", { args })
+  elseif name == "neovim_lsp_hover" then
+    return call_nvim_api("lsp_hover", { args })
+  elseif name == "neovim_lsp_symbols" then
+    return call_nvim_api("lsp_symbols", { args })
+  end
+  return nil, "Unknown tool: " .. tostring(name)
+end
+
+local function write_message(obj, use_content_length)
+  local ok, encoded = pcall(vim.json.encode, obj)
+  if not ok then
+    log_err("JSON encode error: " .. tostring(encoded))
+    return
+  end
+  if use_content_length then
+    io.stdout:write(string.format("Content-Length: %d\r\n\r\n%s", #encoded, encoded))
+  else
+    io.stdout:write(encoded .. "\n")
+  end
+  io.stdout:flush()
+end
+
+local function handle_request(req, use_content_length)
+  if type(req) ~= "table" then
+    return
+  end
+  local id = req.id
+  local method = req.method
+  local params = type(req.params) == "table" and req.params or {}
+
+  -- Notifications have no id -> no response required
+  if id == nil then
+    return
+  end
+
+  if method == "initialize" then
+    write_message({
+      jsonrpc = "2.0",
+      id = id,
+      result = {
+        protocolVersion = params.protocolVersion or PROTOCOL_VERSION,
+        capabilities = {
+          tools = vim.empty_dict(),
+        },
+        serverInfo = {
+          name = SERVER_NAME,
+          version = SERVER_VERSION,
+        },
+      },
+    }, use_content_length)
+    return
+  elseif method == "ping" then
+    write_message({ jsonrpc = "2.0", id = id, result = vim.empty_dict() }, use_content_length)
+    return
+  elseif method == "tools/list" then
+    write_message({
+      jsonrpc = "2.0",
+      id = id,
+      result = { tools = TOOLS },
+    }, use_content_length)
+    return
+  elseif method == "tools/call" then
+    local tool_name = params.name
+    local tool_args = params.arguments
+    local res, err = dispatch_tool(tool_name, tool_args)
+    if err then
+      write_message({
+        jsonrpc = "2.0",
+        id = id,
+        result = {
+          isError = true,
+          content = { { type = "text", text = tostring(err) } },
+        },
+      }, use_content_length)
+    else
+      local text = type(res) == "string" and res or vim.json.encode(res)
+      write_message({
+        jsonrpc = "2.0",
+        id = id,
+        result = {
+          isError = false,
+          content = { { type = "text", text = text } },
+        },
+      }, use_content_length)
+    end
+    return
+  end
+
+  write_message({
+    jsonrpc = "2.0",
+    id = id,
+    error = {
+      code = -32601,
+      message = "Method not found: " .. tostring(method),
+    },
+  }, use_content_length)
+end
+
+-- Main stdio loop (supports both newline-delimited JSON and Content-Length framed JSON-RPC)
+while true do
+  local line = io.stdin:read("*l")
+  if not line then
+    break
+  end
+  local trimmed = vim.trim(line)
+  if trimmed ~= "" then
+    local clen = line:match("^[Cc]ontent%-[Ll]ength:%s*(%d+)")
+    if clen then
+      -- Consume remaining header lines until blank separator line
+      while true do
+        local h = io.stdin:read("*l")
+        if not h or vim.trim(h) == "" then
+          break
+        end
+      end
+      local body = io.stdin:read(tonumber(clen))
+      if not body then
+        break
+      end
+      local ok, req = pcall(vim.json.decode, body)
+      if ok and type(req) == "table" then
+        handle_request(req, true)
+      end
+    else
+      local ok, req = pcall(vim.json.decode, trimmed)
+      if ok and type(req) == "table" then
+        handle_request(req, false)
+      end
+    end
+  end
+end
+
+if rpc_chan and rpc_chan > 0 then
+  pcall(vim.fn.chanclose, rpc_chan)
+end

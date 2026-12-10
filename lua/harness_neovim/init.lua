@@ -113,7 +113,12 @@ function M.install_cli(target_dir)
   if not ok1 then return false, err1 end
   copy_file(bin_lua, dest_lua)
 
-  return true, "Successfully installed nvim-cli to " .. dest_bin
+  local bin_mcp = plugin_root .. "/bin/nvim-mcp"
+  if vim.fn.filereadable(bin_mcp) == 1 then
+    copy_file(bin_mcp, target_dir .. "/nvim-mcp")
+  end
+
+  return true, "Successfully installed nvim-cli & nvim-mcp to " .. target_dir
 end
 
 --- Initialize and configure the plugin

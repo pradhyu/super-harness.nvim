@@ -82,6 +82,12 @@ function M.setup(sh)
 
   bind("n", km.review_changes, function() sh.review() end, "Review Agent Changes")
   bind("n", km.changes_sidebar, function() sh.changes_sidebar() end, "Toggle Prompt Changes Sidebar")
+  bind("n", km.rewind, function() sh.pick_checkpoint() end, "Rewind to Pre-Prompt Checkpoint")
+  bind("n", km.next_hunk, function() sh.next_hunk() end, "Next Agent Hunk")
+  bind("n", km.prev_hunk, function() sh.prev_hunk() end, "Prev Agent Hunk")
+  bind("n", km.accept_hunk, function() sh.accept_hunk() end, "Accept Hunk Under Cursor")
+  bind("n", km.revert_hunk, function() sh.revert_hunk() end, "Revert Hunk Under Cursor")
+  bind("n", km.preview_hunk, function() sh.preview_hunk() end, "Preview Hunk Diff")
   bind("n", km.add_comment, function() sh.add_comment() end, "Add Inline Review Comment")
   bind("v", km.add_comment, visual_wrapper(function(r) sh.add_comment(r) end), "Add Comment on Selection")
   bind("n", km.dispatch_comments, function() sh.dispatch_comments() end, "Dispatch Review Comments")
@@ -94,6 +100,12 @@ function M.setup(sh)
   -- Quickfix changed-file navigation
   bind("n", "]f", function() sh.next_changed_file() end, "Next Changed File")
   bind("n", "[f", function() sh.prev_changed_file() end, "Prev Changed File")
+
+  -- Optional which-key.nvim group label registration (zero-dependency pcall)
+  local ok_wk, wk = pcall(require, "which-key")
+  if ok_wk and type(wk.add) == "function" then
+    pcall(wk.add, { { "<leader>a", group = "AI / SuperHarness", icon = "󰚩" } })
+  end
 end
 
 return M

@@ -3,13 +3,254 @@ local state = require("super_harness.state")
 local log = require("super_harness.utils.log")
 local adapters = require("super_harness.adapters")
 local context = require("super_harness.context")
+local git = require("super_harness.context.git")
 local backends = require("super_harness.backends")
 local picker = require("super_harness.ui.picker")
+
+local uv = vim.uv or vim.loop
 
 local M = {}
 
 M._buf = nil
 M._win = nil
+M._draft = nil
+M._files_cache = { root = nil, ts = 0, files = {} }
+
+local BUILTIN_TOKENS = {
+  { tok = "@file", desc = "Active file reference" },
+  { tok = "@this", desc = "Active file path reference" },
+  { tok = "@sel", desc = "Visual selection with line range" },
+  { tok = "@scope", desc = "Treesitter enclosing function/class" },
+  { tok = "@diag", desc = "Active buffer LSP diagnostics" },
+  { tok = "@wdiag", desc = "Workspace LSP diagnostics" },
+  { tok = "@diff", desc = "Unstaged git diff" },
+  { tok = "@staged", desc = "Staged git diff" },
+  { tok = "@bufs", desc = "All open listed buffers" },
+  { tok = "@qf", desc = "Quickfix list" },
+  { tok = "@changes", desc = "Files changed in current prompt" },
+  { tok = "@tray", desc = "Staged Context Tray items" },
+}
+
+local function now_ms()
+  if uv and uv.now then
+    return uv.now()
+  end
+  return os.time() * 1000
+end
+
+--- Simple subsequence fuzzy match (case-insensitive) returning a score (nil if no match)
+---@param haystack string
+---@param needle string
+---@return integer|nil score
+local function fuzzy_score(haystack, needle)
+  if not needle or needle == "" then
+    return 100
+  end
+  local h = haystack:lower()
+  local n = needle:lower()
+  if h == n then
+    return 1000
+  end
+  if vim.startswith(h, n) then
+    return 800 - #h
+  end
+  local idx = h:find(n, 1, true)
+  if idx then
+    return 600 - idx - math.floor(#h / 4)
+  end
+  -- Subsequence match
+  local pos = 1
+  local gaps = 0
+  for i = 1, #n do
+    local ch = n:sub(i, i)
+    local found = h:find(ch, pos, true)
+    if not found then
+      return nil
+    end
+    gaps = gaps + (found - pos)
+    pos = found + 1
+  end
+  return math.max(1, 300 - gaps - math.floor(#h / 4))
+end
+
+--- Collect project files (cached for 10s; uses git ls-files with uv.fs_scandir fallback)
+---@param root? string
+---@param max_files? integer
+---@return string[]
+function M.collect_project_files(root, max_files)
+  local dir = root or git.project_root()
+  if not dir or dir == "" then
+    return {}
+  end
+  local ts = now_ms()
+  if M._files_cache.root == dir and (ts - M._files_cache.ts) < 10000 then
+    return M._files_cache.files
+  end
+
+  local limit = max_files or 500
+  local files = {}
+
+  local git_root = git.git_root(dir)
+  if git_root then
+    local out, code = log.system({ "git", "-C", git_root, "ls-files", "--cached", "--others", "--exclude-standard" }, { timeout = 2500 })
+    if code == 0 and out and out ~= "" then
+      for line in out:gmatch("[^\r\n]+") do
+        if line ~= "" then
+          table.insert(files, line)
+          if #files >= limit then
+            break
+          end
+        end
+      end
+    end
+  end
+
+  if #files == 0 and uv and uv.fs_scandir then
+    local ignore = { [".git"] = true, ["node_modules"] = true, ["target"] = true, ["dist"] = true, ["build"] = true }
+    local queue = { { path = dir, rel = "", depth = 0 } }
+    local head = 1
+    while head <= #queue and #files < limit do
+      local cur = queue[head]
+      head = head + 1
+      local fd = uv.fs_scandir(cur.path)
+      if fd then
+        while #files < limit do
+          local name, ftype = uv.fs_scandir_next(fd)
+          if not name then
+            break
+          end
+          if not ignore[name] and name:sub(1, 1) ~= "." then
+            local rel = cur.rel ~= "" and (cur.rel .. "/" .. name) or name
+            local full = cur.path .. "/" .. name
+            if not ftype then
+              local st = uv.fs_stat(full)
+              ftype = st and st.type or nil
+            end
+            if ftype == "directory" and cur.depth < 4 then
+              table.insert(queue, { path = full, rel = rel, depth = cur.depth + 1 })
+            elseif ftype == "file" then
+              table.insert(files, rel)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  M._files_cache = { root = dir, ts = ts, files = files }
+  return files
+end
+
+--- Build Vim complete-items for `@...` (tokens, open buffers, project files) or `/...` (slash commands)
+---@param prefix string
+---@param opts? { adapter?: table, cwd?: string, max_items?: integer }
+---@return table[]
+function M.get_completions(prefix, opts)
+  opts = opts or {}
+  local max_items = opts.max_items or 30
+  local items = {}
+
+  if not prefix or prefix == "" then
+    return items
+  end
+
+  if prefix:sub(1, 1) == "/" then
+    local adapter = opts.adapter or (state.get_active() and state.get_active().adapter) or adapters.resolve_default()
+    local needle = prefix:sub(2)
+    for _, cmd in ipairs((adapter and adapter.slash_commands) or {}) do
+      local sc = fuzzy_score(cmd:sub(2), needle)
+      if sc then
+        table.insert(items, {
+          word = cmd .. " ",
+          abbr = cmd,
+          menu = "[slash]",
+          kind = "C",
+          _score = sc + 200,
+        })
+      end
+    end
+  elseif prefix:sub(1, 1) == "@" then
+    local needle = prefix:sub(2)
+    local seen = {}
+
+    -- 1. Built-in context tokens
+    for _, t in ipairs(BUILTIN_TOKENS) do
+      local sc = fuzzy_score(t.tok:sub(2), needle)
+      if sc then
+        table.insert(items, {
+          word = t.tok .. " ",
+          abbr = t.tok,
+          menu = "[token] " .. t.desc,
+          kind = "K",
+          _score = sc + 400,
+        })
+        seen[t.tok] = true
+      end
+    end
+
+    -- 2. Open listed code buffers (prioritized above general project files)
+    local root = opts.cwd or git.project_root()
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted and log.is_code_buffer(b) then
+        local name = vim.api.nvim_buf_get_name(b)
+        if name ~= "" then
+          local rel = git.rel_path(name, root)
+          local key = "@" .. rel
+          if not seen[key] then
+            local sc = fuzzy_score(rel, needle)
+            if sc then
+              table.insert(items, {
+                word = key .. " ",
+                abbr = key,
+                menu = "[buffer]",
+                kind = "B",
+                _score = sc + 200,
+              })
+              seen[key] = true
+            end
+          end
+        end
+      end
+    end
+
+    -- 3. Project files
+    for _, rel in ipairs(M.collect_project_files(root)) do
+      local key = "@" .. rel
+      if not seen[key] then
+        local sc = fuzzy_score(rel, needle)
+        if sc then
+          table.insert(items, {
+            word = key .. " ",
+            abbr = key,
+            menu = "[file]",
+            kind = "F",
+            _score = sc,
+          })
+          seen[key] = true
+        end
+      end
+    end
+  end
+
+  table.sort(items, function(a, b)
+    if a._score ~= b._score then
+      return a._score > b._score
+    end
+    return a.abbr < b.abbr
+  end)
+
+  local out = {}
+  for i = 1, math.min(#items, max_items) do
+    local it = items[i]
+    table.insert(out, {
+      word = it.word,
+      abbr = it.abbr,
+      menu = it.menu,
+      kind = it.kind,
+    })
+  end
+  return out
+end
 
 --- Expand inline @-tokens inside a composed prompt
 ---@param raw string
@@ -136,7 +377,24 @@ function M.expand_tokens(raw, opts)
   return vim.trim(expanded), extra
 end
 
+function M.get_draft()
+  return M._draft
+end
+
+function M.set_draft(text)
+  if type(text) == "string" and vim.trim(text) ~= "" then
+    M._draft = text
+  else
+    M._draft = nil
+  end
+end
+
+function M.clear_draft()
+  M._draft = nil
+end
+
 function M.clear()
+  M._draft = nil
   if M._buf and vim.api.nvim_buf_is_valid(M._buf) then
     vim.api.nvim_buf_set_lines(M._buf, 0, -1, false, { "" })
     if M._win and vim.api.nvim_win_is_valid(M._win) then
@@ -145,7 +403,18 @@ function M.clear()
   end
 end
 
-function M.close()
+---@param opts? { keep_draft?: boolean }
+function M.close(opts)
+  opts = opts or {}
+  local pc = (config.options.ui and config.options.ui.prompt_composer) or {}
+  if opts.keep_draft and pc.save_draft ~= false and M._buf and vim.api.nvim_buf_is_valid(M._buf) then
+    local raw = table.concat(vim.api.nvim_buf_get_lines(M._buf, 0, -1, false), "\n")
+    if vim.trim(raw) ~= "" then
+      M._draft = raw
+    else
+      M._draft = nil
+    end
+  end
   if M._win and vim.api.nvim_win_is_valid(M._win) then
     pcall(vim.api.nvim_win_close, M._win, true)
   end
@@ -156,11 +425,11 @@ function M.close()
   M._buf = nil
 end
 
---- Open Neovim Prompt Composer (full Vim keybindings, motions, :commands, and quick clear)
+--- Open Neovim Prompt Composer (full Vim keybindings, motions, :commands, live @/ completion, draft restore, queueing)
 ---@param opts? { initial_text?: string, bufnr?: integer, start_line?: integer, end_line?: integer, include_tray?: boolean, broadcast?: boolean, layout?: string }
 function M.open(opts)
   opts = opts or {}
-  M.close()
+  M.close({ keep_draft = false })
 
   -- Auto-attach a recent visual selection from a code buffer if none was explicitly provided
   if not opts.start_line and not opts.end_line and not opts.initial_text then
@@ -186,7 +455,9 @@ function M.open(opts)
 
   local active = state.get_active()
   local adapter = active and active.adapter or adapters.resolve_default()
+  local pc = config.options.ui.prompt_composer or {}
 
+  local restored_draft = false
   local init_lines = { "" }
   if opts.initial_text and opts.initial_text ~= "" then
     init_lines = vim.split(opts.initial_text, "\n", { plain = true })
@@ -207,10 +478,12 @@ function M.open(opts)
     end
   elseif opts.include_tray and #context.tray_list() > 0 then
     init_lines = { "@tray", "" }
+  elseif pc.save_draft ~= false and M._draft and vim.trim(M._draft) ~= "" then
+    init_lines = vim.split(M._draft, "\n", { plain = true })
+    restored_draft = true
   end
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, init_lines)
 
-  local pc = config.options.ui.prompt_composer or {}
   local layout = opts.layout or pc.layout or "float"
   local cur_win_cfg = vim.api.nvim_win_get_config(0)
   if layout == "bottom" and cur_win_cfg and cur_win_cfg.relative ~= "" then
@@ -220,7 +493,10 @@ function M.open(opts)
   local target_name = active and active.id or adapter.name
   local tray_n = #context.tray_list()
   local tray_hint = tray_n > 0 and string.format(" | Tray: %d (%s tok)", tray_n, log.format_tokens(context.tray_tokens())) or ""
+  local queued_n = #backends.list_queue(active and active.id or nil)
+  local queue_hint = queued_n > 0 and string.format(" | Queue: %d", queued_n) or ""
   local clear_key = pc.clear_key or "<C-x>"
+  local queue_key = pc.queue_key or "<C-e>"
   local history_key = pc.history_key
   if history_key == nil then
     history_key = "<C-r>"
@@ -236,7 +512,7 @@ function M.open(opts)
   else
     local cols = vim.o.columns
     local lines = vim.o.lines - vim.o.cmdheight
-    local width = math.max(54, math.floor(cols * 0.65))
+    local width = math.max(58, math.floor(cols * 0.65))
     local height = math.max(10, math.floor(lines * 0.40))
     win = vim.api.nvim_open_win(buf, true, {
       relative = "editor",
@@ -246,9 +522,9 @@ function M.open(opts)
       col = math.floor((cols - width) / 2),
       style = "minimal",
       border = (config.options.ui.float or {}).border or "rounded",
-      title = string.format(" 󰚩 Prompt Composer (Vim) → %s%s ", target_name, tray_hint),
+      title = string.format(" 󰚩 Prompt Composer (Vim) → %s%s%s ", target_name, tray_hint, queue_hint),
       title_pos = "center",
-      footer = string.format(" <C-s>/CR Send | %s/:Clear Clear%s | <C-p> Template | <C-t> @token | q/Esc Close ", clear_key, hist_hint),
+      footer = string.format(" <C-s>/CR Send | %s Queue | %s/:Clear%s | <C-p> Tmpl | @file /cmd ", queue_key, clear_key, hist_hint),
       footer_pos = "center",
     })
   end
@@ -262,18 +538,75 @@ function M.open(opts)
     end
     local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     local toks = log.estimate_tokens(text) + (opts.include_tray and context.tray_tokens() or 0)
+    local draft_tag = restored_draft and "  |  [Draft restored]" or ""
     vim.wo[win].winbar = string.format(
-      "%%#Comment# ~%s tokens  |  Target: %s  |  Vim cmds: :Send :Clear :History :Close",
+      "%%#Comment# ~%s tokens  |  Target: %s%s  |  :Send :Queue :Clear :History :Close",
       log.format_tokens(toks),
-      target_name
+      target_name,
+      draft_tag
     )
   end
   update_winbar()
-  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = update_winbar })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    buffer = buf,
+    callback = function()
+      restored_draft = false
+      update_winbar()
+    end,
+  })
 
-  local function submit(is_broadcast)
+  -- Live @file/@token and /slash autocomplete popup in Insert mode (zero-dep native completion)
+  if pc.autocomplete ~= false then
+    vim.api.nvim_create_autocmd("TextChangedI", {
+      buffer = buf,
+      callback = function()
+        if not vim.api.nvim_win_is_valid(win) or vim.fn.mode() ~= "i" then
+          return
+        end
+        local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+        local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+        local before = line:sub(1, col)
+
+        local prefix, start_idx = nil, nil
+        local s_at = before:find("@[%w_%.%-%/]*$")
+        if s_at then
+          prefix = before:sub(s_at)
+          start_idx = s_at
+        elseif before:match("^/[%w_%-]*$") then
+          prefix = before
+          start_idx = 1
+        end
+
+        if prefix and start_idx then
+          local comp_items = M.get_completions(prefix, {
+            adapter = adapter,
+            cwd = active and active.cwd or nil,
+          })
+          if #comp_items > 0 then
+            local saved_copt = vim.o.completeopt
+            if not saved_copt:find("noselect", 1, true) then
+              pcall(function()
+                vim.bo[buf].completeopt = "menuone,noselect,noinsert"
+              end)
+            end
+            pcall(vim.fn.complete, start_idx, comp_items)
+          end
+        end
+      end,
+    })
+
+    vim.keymap.set("i", "<Tab>", function()
+      return vim.fn.pumvisible() == 1 and "<C-n>" or "<Tab>"
+    end, { buffer = buf, expr = true, silent = true })
+    vim.keymap.set("i", "<S-Tab>", function()
+      return vim.fn.pumvisible() == 1 and "<C-p>" or "<S-Tab>"
+    end, { buffer = buf, expr = true, silent = true })
+  end
+
+  local function submit(is_broadcast, is_queue)
     local raw = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-    M.close()
+    M._draft = nil
+    M.close({ keep_draft = false })
     if vim.trim(raw) == "" then
       return
     end
@@ -285,6 +618,16 @@ function M.open(opts)
       start_line = opts.start_line,
       end_line = opts.end_line,
     })
+
+    if is_queue then
+      local ok, pos_or_err = backends.enqueue(expanded, { focus = false })
+      if ok then
+        log.info(string.format("Prompt queued (#%d) — will dispatch when agent is idle.", pos_or_err))
+      else
+        log.error("Failed to queue prompt: " .. tostring(pos_or_err))
+      end
+      return
+    end
 
     if is_broadcast then
       local n = backends.broadcast(expanded, nil, {})
@@ -302,17 +645,23 @@ function M.open(opts)
   local map_opts = { buffer = buf, silent = true }
   vim.keymap.set({ "n", "i" }, "<C-s>", function()
     vim.cmd("stopinsert")
-    submit(opts.broadcast == true)
+    submit(opts.broadcast == true, false)
   end, map_opts)
   if pc.submit_in_normal_cr ~= false then
     vim.keymap.set("n", "<CR>", function()
-      submit(opts.broadcast == true)
+      submit(opts.broadcast == true, false)
     end, map_opts)
   end
   vim.keymap.set({ "n", "i" }, "<C-b>", function()
     vim.cmd("stopinsert")
-    submit(true)
+    submit(true, false)
   end, map_opts)
+  if queue_key and queue_key ~= "" then
+    vim.keymap.set({ "n", "i" }, queue_key, function()
+      vim.cmd("stopinsert")
+      submit(false, true)
+    end, map_opts)
+  end
   if clear_key and clear_key ~= "" then
     vim.keymap.set({ "n", "i" }, clear_key, function()
       M.clear()
@@ -372,19 +721,7 @@ function M.open(opts)
     vim.cmd("stopinsert")
     picker.select({
       title = "Insert Context @-Token",
-      items = {
-        { tok = "@file", desc = "Active file reference" },
-        { tok = "@sel", desc = "Visual selection with line range" },
-        { tok = "@scope", desc = "Treesitter enclosing function/class" },
-        { tok = "@diag", desc = "Active buffer LSP diagnostics" },
-        { tok = "@wdiag", desc = "Workspace LSP diagnostics" },
-        { tok = "@diff", desc = "Unstaged git diff" },
-        { tok = "@staged", desc = "Staged git diff" },
-        { tok = "@bufs", desc = "All open listed buffers" },
-        { tok = "@qf", desc = "Quickfix list" },
-        { tok = "@changes", desc = "Files changed in current prompt" },
-        { tok = "@tray", desc = "Staged Context Tray items" },
-      },
+      items = BUILTIN_TOKENS,
       format_item = function(item)
         return string.format("%-10s  %s", item.tok, item.desc)
       end,
@@ -400,30 +737,37 @@ function M.open(opts)
       end,
     })
   end, map_opts)
-  vim.keymap.set("n", "q", M.close, map_opts)
-  vim.keymap.set("n", "<Esc>", M.close, map_opts)
+
+  local function close_keeping_draft()
+    M.close({ keep_draft = true })
+  end
+  vim.keymap.set("n", "q", close_keeping_draft, map_opts)
+  vim.keymap.set("n", "<Esc>", close_keeping_draft, map_opts)
   vim.keymap.set({ "n", "i" }, "<C-q>", function()
     pcall(vim.cmd, "stopinsert")
-    M.close()
+    close_keeping_draft()
   end, map_opts)
 
   -- Buffer-local Neovim Ex commands for power-user prompt control
   vim.api.nvim_buf_create_user_command(buf, "Send", function()
-    submit(opts.broadcast == true)
+    submit(opts.broadcast == true, false)
   end, { desc = "Send prompt to active SuperHarness agent" })
+  vim.api.nvim_buf_create_user_command(buf, "Queue", function()
+    submit(false, true)
+  end, { desc = "Queue follow-up prompt to auto-dispatch when agent is idle" })
   vim.api.nvim_buf_create_user_command(buf, "Broadcast", function()
-    submit(true)
+    submit(true, false)
   end, { desc = "Broadcast prompt to all active SuperHarness sessions" })
   vim.api.nvim_buf_create_user_command(buf, "Clear", function()
     M.clear()
     update_winbar()
-  end, { desc = "Clear all prompt text" })
+  end, { desc = "Clear all prompt text and saved draft" })
   vim.api.nvim_buf_create_user_command(buf, "History", function()
     open_history()
   end, { desc = "Search previous prompts and load into Prompt Composer" })
   vim.api.nvim_buf_create_user_command(buf, "Close", function()
-    M.close()
-  end, { desc = "Close Prompt Composer" })
+    close_keeping_draft()
+  end, { desc = "Close Prompt Composer (preserving draft)" })
 
   pcall(vim.api.nvim_win_set_cursor, win, { vim.api.nvim_buf_line_count(buf), 0 })
   vim.cmd("startinsert")

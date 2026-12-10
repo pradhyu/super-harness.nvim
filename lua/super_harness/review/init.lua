@@ -1,11 +1,14 @@
 local log = require("super_harness.utils.log")
 local git = require("super_harness.context.git")
 local adapters = require("super_harness.adapters")
+local checkpoint = require("super_harness.review.checkpoint")
 
 local M = {}
 
 ---@type table<string, string[]> Snapshot of file contents before agent turn (abs_path -> lines)
 M.snapshots = {}
+---@type table<string, string[]> Per-file baseline overrides after partial hunk accepts (abs_path -> lines)
+M.hunk_baselines = {}
 ---@type table<string, boolean>
 M.accepted = {}
 ---@type table[]
@@ -15,6 +18,20 @@ M._baseline_time = nil
 ---@type table[] Per-prompt file change tracking history
 M.prompt_turns = {}
 M._prompt_seq = 0
+
+local function refresh_inline_comments(bufnr)
+  local ok, inline = pcall(require, "super_harness.review.inline")
+  if ok and inline.refresh_comments then
+    pcall(inline.refresh_comments, bufnr)
+  end
+end
+
+local function refresh_inline_hunks(bufnr)
+  local ok, inline = pcall(require, "super_harness.review.inline")
+  if ok and inline.refresh_hunks then
+    pcall(inline.refresh_hunks, bufnr)
+  end
+end
 
 local function file_signature(abs_path)
   if not abs_path or abs_path == "" or vim.fn.filereadable(abs_path) ~= 1 then
@@ -85,6 +102,10 @@ function M.begin_prompt_turn(sess, prompt_text)
     end
   end
 
+  -- Capture git shadow-tree checkpoint (zero impact on real .git/index)
+  local cp = checkpoint.capture(cwd)
+  M.hunk_baselines = {}
+
   -- Collapse older turns so the latest prompt is focused in the sidebar
   for _, prev in ipairs(M.prompt_turns) do
     prev.collapsed = true
@@ -99,6 +120,7 @@ function M.begin_prompt_turn(sess, prompt_text)
     started_at = os.time(),
     cwd = cwd,
     root = root,
+    checkpoint = cp,
     baseline_files = baseline_files,
     files = {},
     collapsed = false,
@@ -113,6 +135,22 @@ function M.get_prompt_turns()
   return M.prompt_turns
 end
 
+--- Return a tracked prompt turn by numeric ID (defaults to active/latest turn)
+---@param turn_id? integer
+---@return table|nil
+function M.get_prompt_turn(turn_id)
+  if not turn_id then
+    return M.prompt_turns[#M.prompt_turns]
+  end
+  local target = tonumber(turn_id)
+  for _, t in ipairs(M.prompt_turns) do
+    if t.id == target then
+      return t
+    end
+  end
+  return nil
+end
+
 --- Return the most recent active prompt turn
 ---@return table|nil
 function M.get_active_prompt_turn()
@@ -123,6 +161,24 @@ end
 function M.clear_prompt_turns()
   M.prompt_turns = {}
   M._prompt_seq = 0
+  M.hunk_baselines = {}
+end
+
+--- Time-travel rewind: restore the working tree to its exact pre-turn shadow-tree checkpoint
+---@param turn_id? integer
+---@return boolean ok, table report, table|nil turn
+function M.rewind_turn(turn_id)
+  local turn = M.get_prompt_turn(turn_id)
+  if not turn or not turn.checkpoint then
+    return false, { restored = {}, deleted = {}, errors = { "No checkpoint found for turn " .. tostring(turn_id or "latest") } }, turn
+  end
+
+  local ok, report = checkpoint.restore_all(turn.checkpoint)
+  M.accepted = {}
+  M.hunk_baselines = {}
+  M.refresh_prompt_changes(turn.root or turn.cwd)
+  refresh_inline_hunks()
+  return ok, report, turn
 end
 
 --- Recompute files changed during the active prompt turn compared to its pre-prompt baseline
@@ -257,17 +313,32 @@ function M.get_changed_files(cwd)
   return files
 end
 
---- Get baseline lines for a file (active prompt pre-turn baseline, git HEAD, else snapshot)
+--- Get baseline lines for a file (hunk-accepted baseline, turn checkpoint, pre-turn baseline, git HEAD, else snapshot)
 ---@param abs_path string
 ---@param cwd? string
+---@param turn_id? integer
 ---@return string[]
-function M.get_baseline_lines(abs_path, cwd)
-  local turn = M.get_active_prompt_turn()
-  if turn and turn.baseline_files then
-    local rel = git.rel_path(abs_path, turn.root or turn.cwd or cwd)
-    local base = turn.baseline_files[rel]
-    if base and type(base.lines) == "table" then
-      return vim.deepcopy(base.lines)
+function M.get_baseline_lines(abs_path, cwd, turn_id)
+  if M.hunk_baselines[abs_path] then
+    return vim.deepcopy(M.hunk_baselines[abs_path])
+  end
+  local turn = M.get_prompt_turn(turn_id)
+  if turn then
+    if turn.checkpoint then
+      local cp_lines, existed = checkpoint.get_file_lines(turn.checkpoint, abs_path)
+      if existed and type(cp_lines) == "table" then
+        return cp_lines
+      elseif turn.checkpoint.kind == "git_tree" then
+        -- File did not exist before this turn (newly created by agent)
+        return {}
+      end
+    end
+    if turn.baseline_files then
+      local rel = git.rel_path(abs_path, turn.root or turn.cwd or cwd)
+      local base = turn.baseline_files[rel]
+      if base and type(base.lines) == "table" then
+        return vim.deepcopy(base.lines)
+      end
     end
   end
   local root = git.git_root(cwd or abs_path)
@@ -295,6 +366,7 @@ function M.accept_file(path, stage_git)
       log.system({ "git", "-C", root, "add", "--", git.rel_path(path, root) })
     end
   end
+  refresh_inline_hunks()
 end
 
 --- Accept all changed files in current turn
@@ -309,11 +381,25 @@ function M.accept_all(cwd, stage_git)
   return #files
 end
 
---- Revert a changed file to git HEAD or snapshot
+--- Revert a changed file to its pre-turn checkpoint (preserving earlier uncommitted work), git HEAD, or snapshot
 ---@param abs_path string
 ---@param cwd? string
+---@param turn_id? integer
 ---@return boolean, string|nil
-function M.revert_file(abs_path, cwd)
+function M.revert_file(abs_path, cwd, turn_id)
+  local turn = M.get_prompt_turn(turn_id)
+  if turn and turn.checkpoint then
+    local ok_cp, act = checkpoint.restore_file(turn.checkpoint, abs_path)
+    if ok_cp then
+      local rel = git.rel_path(abs_path, turn.root or turn.cwd or cwd)
+      M.accepted[rel] = nil
+      M.accepted[abs_path] = nil
+      M.hunk_baselines[abs_path] = nil
+      refresh_inline_hunks()
+      return true, act
+    end
+  end
+
   local root = git.git_root(cwd or abs_path)
   if root then
     local rel = git.rel_path(abs_path, root)
@@ -321,7 +407,9 @@ function M.revert_file(abs_path, cwd)
     if code == 0 then
       M.accepted[rel] = nil
       M.accepted[abs_path] = nil
+      M.hunk_baselines[abs_path] = nil
       pcall(vim.cmd, "silent! checktime")
+      refresh_inline_hunks()
       return true, nil
     end
   end
@@ -330,7 +418,9 @@ function M.revert_file(abs_path, cwd)
     local ok = pcall(vim.fn.writefile, M.snapshots[abs_path], abs_path)
     if ok then
       M.accepted[abs_path] = nil
+      M.hunk_baselines[abs_path] = nil
       pcall(vim.cmd, "silent! checktime")
+      refresh_inline_hunks()
       return true, nil
     end
   end
@@ -379,6 +469,7 @@ function M.add_comment(bufnr, start_line, end_line, comment_text)
     created_at = os.time(),
   }
   table.insert(M.comments, entry)
+  refresh_inline_comments(bufnr)
   return entry
 end
 
@@ -389,13 +480,37 @@ end
 function M.remove_comment(idx)
   if M.comments[idx] then
     table.remove(M.comments, idx)
+    refresh_inline_comments()
     return true
   end
   return false
 end
 
+--- Remove review comment(s) overlapping a buffer line (defaults to current buffer & cursor line)
+---@param bufnr? integer
+---@param line? integer
+---@return integer removed_count
+function M.remove_comment_at(bufnr, line)
+  local buf = bufnr or vim.api.nvim_get_current_buf()
+  local abs = vim.api.nvim_buf_get_name(buf)
+  local lnum = line or vim.api.nvim_win_get_cursor(0)[1]
+  local removed = 0
+  for i = #M.comments, 1, -1 do
+    local c = M.comments[i]
+    if c.abs_path == abs and lnum >= (c.start_line or 1) and lnum <= (c.end_line or c.start_line or 1) then
+      table.remove(M.comments, i)
+      removed = removed + 1
+    end
+  end
+  if removed > 0 then
+    refresh_inline_comments(buf)
+  end
+  return removed
+end
+
 function M.clear_comments()
   M.comments = {}
+  refresh_inline_comments()
 end
 
 function M.format_comments_payload(adapter)
