@@ -230,6 +230,140 @@ function M.collect_buffers()
   }
 end
 
+--- Collect recent non-harness Neovim :terminal buffer output (e.g. failing build or dev server crash)
+---@param opts? { max_lines?: integer }
+---@return table|nil
+function M.collect_terminal_output(opts)
+  opts = opts or {}
+  local limit = opts.max_lines or 60
+  local best_buf = nil
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "terminal" and not vim.b[b].super_harness_buf then
+      best_buf = b
+    end
+  end
+  if not best_buf then
+    return nil
+  end
+  local total = vim.api.nvim_buf_line_count(best_buf)
+  local scan_start = math.max(0, total - math.max(limit * 2, 120))
+  local raw = vim.api.nvim_buf_get_lines(best_buf, scan_start, total, false)
+  local lines = {}
+  for i = #raw, 1, -1 do
+    local l = raw[i] or ""
+    if vim.trim(l) ~= "" then
+      table.insert(lines, 1, l)
+      if #lines >= limit then
+        break
+      end
+    end
+  end
+  if #lines == 0 then
+    return nil
+  end
+  local text = "Recent Terminal Output:\n```\n" .. table.concat(lines, "\n") .. "\n```"
+  return {
+    key = "terminal:" .. tostring(best_buf),
+    kind = "terminal",
+    label = string.format("Terminal Output (%d lines)", #lines),
+    text = text,
+    tokens = log.estimate_tokens(text),
+  }
+end
+
+--- Collect recent git commit history (git log -n N --oneline)
+---@param opts? { count?: integer, cwd?: string }
+---@return table|nil
+function M.collect_git_log(opts)
+  opts = opts or {}
+  local root = git.git_root(opts.cwd)
+  if not root then
+    return nil
+  end
+  local n = tonumber(opts.count) or 10
+  local out, code = log.system({ "git", "-C", root, "log", "-n", tostring(n), "--oneline" })
+  if code ~= 0 or vim.trim(out or "") == "" then
+    return nil
+  end
+  local text = "Recent Git Commits:\n```\n" .. vim.trim(out) .. "\n```"
+  return {
+    key = "git:log:" .. tostring(n),
+    kind = "git_log",
+    label = string.format("Git Log (last %d)", n),
+    text = text,
+    tokens = log.estimate_tokens(text),
+  }
+end
+
+--- Collect last verification / test run output from super_harness.verify
+---@return table|nil
+function M.collect_last_test()
+  local ok, verify = pcall(require, "super_harness.verify")
+  if not ok or not verify.get_last_result then
+    return nil
+  end
+  local res = verify.get_last_result()
+  if not res then
+    return nil
+  end
+  local status = res.code == 0 and "PASSED" or ("FAILED (exit " .. tostring(res.code) .. ")")
+  local text = string.format("Last Test Run (`%s` — %s, %dms):\n```\n%s\n```", res.cmd, status, res.duration_ms or 0, vim.trim(res.output or ""))
+  return {
+    key = "test:last",
+    kind = "test",
+    label = string.format("Last Test (%s)", status),
+    text = text,
+    tokens = log.estimate_tokens(text),
+  }
+end
+
+--- Save an image from the OS clipboard (Wayland wl-paste, X11 xclip, macOS pngpaste) to a temp PNG
+---@param target_path? string
+---@return table|nil
+function M.collect_clipboard_image(target_path)
+  local out_path = target_path or string.format("/tmp/super-harness-clip-%d-%d.png", os.time(), math.random(100, 999))
+  local saved = false
+
+  if vim.fn.executable("wl-paste") == 1 then
+    local raw, code = log.system({ "wl-paste", "--no-newline", "--type", "image/png" }, { text = false, timeout = 2000 })
+    if code == 0 and raw and #raw > 8 then
+      local f = io.open(out_path, "wb")
+      if f then
+        f:write(raw)
+        f:close()
+        saved = true
+      end
+    end
+  elseif vim.fn.executable("xclip") == 1 then
+    local raw, code = log.system({ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" }, { text = false, timeout = 2000 })
+    if code == 0 and raw and #raw > 8 then
+      local f = io.open(out_path, "wb")
+      if f then
+        f:write(raw)
+        f:close()
+        saved = true
+      end
+    end
+  elseif vim.fn.executable("pngpaste") == 1 then
+    local _, code = log.system({ "pngpaste", out_path }, { timeout = 2000 })
+    if code == 0 and vim.fn.filereadable(out_path) == 1 then
+      saved = true
+    end
+  end
+
+  if not saved then
+    return nil
+  end
+  return {
+    key = "image:" .. out_path,
+    kind = "image",
+    label = "Clipboard Image: " .. vim.fn.fnamemodify(out_path, ":t"),
+    rel_path = out_path,
+    text = "@" .. out_path,
+    tokens = log.estimate_tokens(out_path),
+  }
+end
+
 -- =============================================================================
 -- Context Tray (Staging Queue)
 -- =============================================================================

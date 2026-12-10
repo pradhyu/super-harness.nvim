@@ -14,11 +14,17 @@ local SUBCOMMANDS = {
   "send",
   "send-context",
   "compose",
+  "inline",
   "prompt",
   "prompt-mode",
   "history",
   "queue",
   "broadcast",
+  "arena",
+  "worktrees",
+  "verify",
+  "verify-loop",
+  "verify-stop",
   "tray",
   "review",
   "rewind",
@@ -35,8 +41,12 @@ local SUBCOMMANDS = {
   "clear-comments",
   "dispatch-comments",
   "sessions",
+  "next-session",
+  "prev-session",
+  "restore",
   "pick",
   "hud",
+  "help",
   "qa",
   "transcript",
   "approval",
@@ -79,6 +89,8 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.send_context(kind, r_opts)
   elseif sub == "compose" then
     sh.compose(r_opts)
+  elseif sub == "inline" then
+    sh.inline_edit(r_opts)
   elseif sub == "prompt" then
     sh.pick_prompt(r_opts)
   elseif sub == "prompt-mode" then
@@ -123,6 +135,17 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
       r_opts.text = text
     end
     sh.broadcast(r_opts)
+  elseif sub == "arena" or sub == "worktrees" then
+    sh.arena()
+  elseif sub == "verify" or sub == "fix-tests" then
+    local cmd = table.concat(vim.list_slice(fargs, 2), " ")
+    sh.verify({ cmd = cmd ~= "" and cmd or nil })
+  elseif sub == "verify-loop" then
+    local max_r = tonumber(fargs[2])
+    local cmd = max_r and table.concat(vim.list_slice(fargs, 3), " ") or table.concat(vim.list_slice(fargs, 2), " ")
+    sh.verify_loop({ max_retries = max_r, cmd = cmd ~= "" and cmd or nil })
+  elseif sub == "verify-stop" then
+    sh.stop_verify_loop()
   elseif sub == "tray" then
     local act = (fargs[2] or "show"):lower()
     if act == "add" then
@@ -182,10 +205,18 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.dispatch_comments()
   elseif sub == "sessions" or sub == "session" then
     sh.pick_session()
+  elseif sub == "next-session" then
+    sh.next_session()
+  elseif sub == "prev-session" then
+    sh.prev_session()
+  elseif sub == "restore" then
+    sh.restore_sessions()
   elseif sub == "pick" then
     sh.pick_adapter()
   elseif sub == "hud" then
     sh.hud(fargs[2])
+  elseif sub == "help" then
+    sh.help()
   elseif sub == "qa" or sub == "transcript" then
     sh.transcript({ filter = fargs[2] })
   elseif sub == "approval" or sub == "approve" then
@@ -239,7 +270,7 @@ end, {
       end
       return { "drawer", "bottom", "float", "tab", "background", "detached" }
     elseif sub == "send-context" then
-      return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "changes", "tray" }
+      return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "term", "log", "test", "img", "changes", "tray" }
     elseif sub == "changes" then
       return { "toggle", "on", "off", "refresh" }
     elseif sub == "queue" then

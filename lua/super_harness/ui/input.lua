@@ -27,6 +27,10 @@ local BUILTIN_TOKENS = {
   { tok = "@staged", desc = "Staged git diff" },
   { tok = "@bufs", desc = "All open listed buffers" },
   { tok = "@qf", desc = "Quickfix list" },
+  { tok = "@term", desc = "Recent non-harness terminal output" },
+  { tok = "@log", desc = "Recent git commits (git log -n 10)" },
+  { tok = "@test", desc = "Last verification / test run output" },
+  { tok = "@img", desc = "Paste screenshot image from clipboard" },
   { tok = "@changes", desc = "Files changed in current prompt" },
   { tok = "@tray", desc = "Staged Context Tray items" },
 }
@@ -350,6 +354,37 @@ function M.expand_tokens(raw, opts)
         return "(quickfix list attached)"
       end
       return "(empty quickfix)"
+    end,
+    term = function()
+      local item = context.collect_terminal_output()
+      if item then
+        table.insert(extra, item)
+        return "(recent terminal output attached)"
+      end
+      return "(no terminal output)"
+    end,
+    log = function()
+      local item = context.collect_git_log()
+      if item then
+        table.insert(extra, item)
+        return "(recent git log attached)"
+      end
+      return "(no git log)"
+    end,
+    test = function()
+      local item = context.collect_last_test()
+      if item then
+        table.insert(extra, item)
+        return "(last test output attached)"
+      end
+      return "(no test run recorded)"
+    end,
+    img = function()
+      local item = context.collect_clipboard_image()
+      if item and item.rel_path then
+        return "@" .. item.rel_path
+      end
+      return "(no clipboard image)"
     end,
     changes = function()
       local item = context.collect_prompt_changes()

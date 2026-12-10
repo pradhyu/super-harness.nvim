@@ -116,19 +116,142 @@ function M.parse_antigravity_jsonl(filepath)
   return turns
 end
 
---- Find the most recently modified Antigravity transcript.jsonl
----@param brain_dir? string
----@return string|nil
-function M.find_latest_antigravity_transcript(brain_dir)
-  local base = brain_dir or vim.fn.expand("~/.gemini/antigravity-cli/brain")
-  if vim.fn.isdirectory(base) ~= 1 then
+--- Extract plain text from Claude / Codex structured message content (string or array of content blocks)
+---@param content any
+---@return string
+local function extract_content_text(content)
+  if type(content) == "string" then
+    return vim.trim(content)
+  end
+  if type(content) == "table" then
+    local parts = {}
+    for _, block in ipairs(content) do
+      if type(block) == "string" then
+        local t = vim.trim(block)
+        if t ~= "" then table.insert(parts, t) end
+      elseif type(block) == "table" and (block.type == "text" or block.type == "input_text" or block.type == "output_text" or block.text) then
+        local t = vim.trim(tostring(block.text or ""))
+        if t ~= "" then table.insert(parts, t) end
+      end
+    end
+    return table.concat(parts, "\n\n")
+  end
+  return ""
+end
+
+--- Parse a Claude Code JSONL transcript (~/.claude/projects/*/*.jsonl) into structured Q&A turns
+---@param filepath string
+---@return table[] turns
+function M.parse_claude_jsonl(filepath)
+  if not filepath or filepath == "" or vim.fn.filereadable(filepath) ~= 1 then
+    return {}
+  end
+  local ok_read, lines = pcall(vim.fn.readfile, filepath)
+  if not ok_read or type(lines) ~= "table" then
+    return {}
+  end
+  local turns = {}
+  local current = nil
+  for _, line in ipairs(lines) do
+    if line and line ~= "" then
+      local ok, obj = pcall(vim.json.decode, line)
+      if ok and type(obj) == "table" then
+        local role = obj.type or (obj.message and obj.message.role)
+        local text = extract_content_text((obj.message and obj.message.content) or obj.content)
+        if role == "user" and text ~= "" and not obj.isMeta then
+          current = {
+            id = #turns + 1,
+            question = text,
+            answer = "",
+            created_at = obj.timestamp or "",
+            collapsed = false,
+            pinned = false,
+          }
+          table.insert(turns, current)
+        elseif role == "assistant" and text ~= "" then
+          if not current then
+            current = {
+              id = #turns + 1,
+              question = "(Session start)",
+              answer = text,
+              created_at = obj.timestamp or "",
+              collapsed = false,
+              pinned = false,
+            }
+            table.insert(turns, current)
+          elseif current.answer == "" then
+            current.answer = text
+          else
+            current.answer = current.answer .. "\n\n" .. text
+          end
+        end
+      end
+    end
+  end
+  return turns
+end
+
+--- Parse a Codex CLI JSONL transcript (~/.codex/sessions/.../*.jsonl) into structured Q&A turns
+---@param filepath string
+---@return table[] turns
+function M.parse_codex_jsonl(filepath)
+  if not filepath or filepath == "" or vim.fn.filereadable(filepath) ~= 1 then
+    return {}
+  end
+  local ok_read, lines = pcall(vim.fn.readfile, filepath)
+  if not ok_read or type(lines) ~= "table" then
+    return {}
+  end
+  local turns = {}
+  local current = nil
+  for _, line in ipairs(lines) do
+    if line and line ~= "" then
+      local ok, obj = pcall(vim.json.decode, line)
+      if ok and type(obj) == "table" then
+        local payload = type(obj.payload) == "table" and obj.payload or obj
+        local role = payload.role
+        local text = extract_content_text(payload.content or payload.text)
+        if role == "user" and text ~= "" then
+          current = {
+            id = #turns + 1,
+            question = text,
+            answer = "",
+            created_at = obj.timestamp or "",
+            collapsed = false,
+            pinned = false,
+          }
+          table.insert(turns, current)
+        elseif role == "assistant" and text ~= "" then
+          if not current then
+            current = {
+              id = #turns + 1,
+              question = "(Session start)",
+              answer = text,
+              created_at = obj.timestamp or "",
+              collapsed = false,
+              pinned = false,
+            }
+            table.insert(turns, current)
+          elseif current.answer == "" then
+            current.answer = text
+          else
+            current.answer = current.answer .. "\n\n" .. text
+          end
+        end
+      end
+    end
+  end
+  return turns
+end
+
+local function find_latest_file(base_dir, glob_pattern)
+  if not base_dir or vim.fn.isdirectory(base_dir) ~= 1 then
     return nil
   end
-  local matches = vim.fn.globpath(base, "*/.system_generated/logs/transcript.jsonl", true, true)
+  local matches = vim.fn.globpath(base_dir, glob_pattern, true, true)
   if type(matches) ~= "table" or #matches == 0 then
     return nil
   end
-
   local best_path = nil
   local best_mtime = -1
   for _, p in ipairs(matches) do
@@ -140,6 +263,27 @@ function M.find_latest_antigravity_transcript(brain_dir)
     end
   end
   return best_path
+end
+
+--- Find the most recently modified Antigravity transcript.jsonl
+---@param brain_dir? string
+---@return string|nil
+function M.find_latest_antigravity_transcript(brain_dir)
+  return find_latest_file(brain_dir or vim.fn.expand("~/.gemini/antigravity-cli/brain"), "*/.system_generated/logs/transcript.jsonl")
+end
+
+--- Find the most recently modified Claude Code JSONL transcript
+---@param claude_dir? string
+---@return string|nil
+function M.find_latest_claude_transcript(claude_dir)
+  return find_latest_file(claude_dir or vim.fn.expand("~/.claude/projects"), "*/*.jsonl")
+end
+
+--- Find the most recently modified Codex CLI JSONL transcript
+---@param codex_dir? string
+---@return string|nil
+function M.find_latest_codex_transcript(codex_dir)
+  return find_latest_file(codex_dir or vim.fn.expand("~/.codex/sessions"), "**/*.jsonl")
 end
 
 --- Record a new user question on a live session
@@ -224,15 +368,33 @@ function M.collect_turns(opts)
     label = "Antigravity"
   else
     local sess = opts.session or state.get_active()
-    local is_agy = (not sess) or (sess.adapter and sess.adapter.name == "antigravity")
+    local adapter_name = sess and sess.adapter and sess.adapter.name or nil
 
-    if is_agy then
+    if (not adapter_name) or adapter_name == "antigravity" then
       local latest = M.find_latest_antigravity_transcript(opts.brain_dir)
       if latest then
         local agy_turns = M.parse_antigravity_jsonl(latest)
         if #agy_turns > 0 then
           turns = agy_turns
           label = sess and sess.id or "Antigravity"
+        end
+      end
+    elseif adapter_name == "claude" then
+      local latest = M.find_latest_claude_transcript(opts.claude_dir)
+      if latest then
+        local claude_turns = M.parse_claude_jsonl(latest)
+        if #claude_turns > 0 then
+          turns = claude_turns
+          label = sess and sess.id or "Claude Code"
+        end
+      end
+    elseif adapter_name == "codex" then
+      local latest = M.find_latest_codex_transcript(opts.codex_dir)
+      if latest then
+        local codex_turns = M.parse_codex_jsonl(latest)
+        if #codex_turns > 0 then
+          turns = codex_turns
+          label = sess and sess.id or "Codex"
         end
       end
     end

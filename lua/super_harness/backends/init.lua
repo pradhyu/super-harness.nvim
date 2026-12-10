@@ -115,6 +115,46 @@ function M.zoom(id)
   return window.zoom(sess)
 end
 
+--- Quick-cycle to the next (+1) or previous (-1) live session
+---@param delta integer
+---@return SuperHarnessSession|nil
+function M.cycle(delta)
+  local live = {}
+  for _, s in ipairs(state.list()) do
+    if s.state ~= "exited" then
+      table.insert(live, s)
+    end
+  end
+  if #live == 0 then
+    log.info("No active agent sessions.")
+    return nil
+  end
+  if #live == 1 then
+    M.show(live[1].id)
+    return live[1]
+  end
+
+  local active = state.get_active()
+  local cur_idx = 1
+  for i, s in ipairs(live) do
+    if active and s.id == active.id then
+      cur_idx = i
+      break
+    end
+  end
+
+  local next_idx = ((cur_idx - 1 + (delta or 1)) % #live) + 1
+  local target = live[next_idx]
+  local was_visible = active and window.is_visible(active)
+  local prev_layout = active and active.layout or nil
+  if was_visible and active.id ~= target.id then
+    M.hide(active.id)
+  end
+  M.show(target.id, prev_layout)
+  log.info(string.format("Switched session → %s (%d/%d)", target.id, next_idx, #live))
+  return target
+end
+
 --- Toggle active session (or a specific adapter / layout)
 ---@param adapter_name? string
 ---@param opts? table

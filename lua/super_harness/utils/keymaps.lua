@@ -56,6 +56,8 @@ function M.setup(sh)
   bind("n", km.select_session, function() sh.pick_session() end, "Select / Switch Session")
   bind("n", km.hud, function() sh.hud() end, "Control Center HUD")
   bind("n", km.qa_transcript, function() sh.transcript() end, "Collapsible Q&A Transcript")
+  bind("n", km.inline_edit, function() sh.inline_edit() end, "Inline Ask & Edit Mini-Bar")
+  bind("v", km.inline_edit, visual_wrapper(function(r) sh.inline_edit(r) end), "Inline Edit Selection")
 
   bind({ "n", "t" }, km.compose, function()
     pcall(vim.cmd, "stopinsert")
@@ -79,6 +81,9 @@ function M.setup(sh)
 
   bind("n", km.broadcast, function() sh.broadcast() end, "Broadcast to All Sessions")
   bind("v", km.broadcast, visual_wrapper(function(r) sh.broadcast(r) end), "Broadcast Selection")
+  bind("n", km.arena, function() sh.arena() end, "Worktree Arena (Isolated Swarm)")
+  bind("n", km.verify, function() sh.verify() end, "Verify Tests & Auto-Fix Failure")
+  bind("n", km.help, function() sh.help() end, "Interactive Help & Command Palette")
 
   bind("n", km.review_changes, function() sh.review() end, "Review Agent Changes")
   bind("n", km.changes_sidebar, function() sh.changes_sidebar() end, "Toggle Prompt Changes Sidebar")
@@ -90,6 +95,7 @@ function M.setup(sh)
   bind("n", km.preview_hunk, function() sh.preview_hunk() end, "Preview Hunk Diff")
   bind("n", km.add_comment, function() sh.add_comment() end, "Add Inline Review Comment")
   bind("v", km.add_comment, visual_wrapper(function(r) sh.add_comment(r) end), "Add Comment on Selection")
+  bind("n", km.delete_comment, function() sh.delete_comment() end, "Delete Review Comment at Cursor")
   bind("n", km.dispatch_comments, function() sh.dispatch_comments() end, "Dispatch Review Comments")
 
   bind("n", km.slash_commands, function() sh.pick_slash() end, "Agent Slash Commands")
@@ -97,9 +103,11 @@ function M.setup(sh)
   bind({ "n", "t" }, km.zoom, function() sh.zoom() end, "Toggle Fullscreen Zoom")
   bind("n", km.kill, function() sh.kill() end, "Kill Active Session")
 
-  -- Quickfix changed-file navigation
+  -- Quickfix changed-file & session navigation
   bind("n", "]f", function() sh.next_changed_file() end, "Next Changed File")
   bind("n", "[f", function() sh.prev_changed_file() end, "Prev Changed File")
+  bind("n", "]a", function() sh.next_session() end, "Next Agent Session")
+  bind("n", "[a", function() sh.prev_session() end, "Prev Agent Session")
 
   -- Optional which-key.nvim group label registration (zero-dependency pcall)
   local ok_wk, wk = pcall(require, "which-key")

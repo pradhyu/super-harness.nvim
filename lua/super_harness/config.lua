@@ -86,6 +86,7 @@ M.defaults = {
     select_session = "<leader>aS",
     hud = "<leader>ah",
     qa_transcript = "<leader>aq",
+    inline_edit = "<leader>ak",
     compose = "<leader>ap",
     send_selection = "<leader>as",
     send_file = "<leader>af",
@@ -96,6 +97,9 @@ M.defaults = {
     prompt_library = "<leader>al",
     prompt_history = "<leader>aH",
     broadcast = "<leader>ab",
+    arena = "<leader>aW",
+    verify = "<leader>aV",
+    help = "<leader>a?",
     review_changes = "<leader>ar",
     changes_sidebar = "<leader>ag",
     rewind = "<leader>au",
@@ -105,6 +109,7 @@ M.defaults = {
     revert_hunk = "<leader>aU",
     preview_hunk = "<leader>av",
     add_comment = "<leader>ac",
+    delete_comment = "<leader>aX",
     dispatch_comments = "<leader>aC",
     slash_commands = "<leader>a/",
     resume = "<leader>aR",
@@ -152,6 +157,14 @@ M.defaults = {
     auto_submit = true,
     start_in_project_root = true,
     queue_when_busy = false, -- when true, sending while agent is thinking/executing auto-queues the prompt
+    persist = true, -- remember project sessions for :SuperHarness restore
+  },
+
+  -- Auto-verify TDD test/build loop
+  verify = {
+    cmd = nil, -- auto-detects project test runner if nil (or override in .superharness.lua)
+    max_retries = 3,
+    timeout_ms = 60000,
   },
 
   -- Bidirectional RPC & built-in nvim-cli (formerly harness-use-neovim)

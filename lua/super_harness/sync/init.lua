@@ -426,9 +426,24 @@ function M.setup()
     })
   end
 
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "SuperHarnessStarted",
+    callback = function(ev)
+      local ok_ss, ss = pcall(require, "super_harness.session_store")
+      if ok_ss and ss.save then
+        pcall(ss.save, ev and ev.data and ev.data.cwd or nil)
+      end
+    end,
+  })
+
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      local ok_ss, ss = pcall(require, "super_harness.session_store")
+      if ok_ss and ss.save then
+        pcall(ss.save)
+      end
       watcher.stop_all()
     end,
   })

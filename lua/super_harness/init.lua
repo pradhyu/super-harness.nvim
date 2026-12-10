@@ -11,11 +11,16 @@ local diffsplit = require("super_harness.review.diffsplit")
 local quickfix = require("super_harness.review.quickfix")
 local picker = require("super_harness.ui.picker")
 local input = require("super_harness.ui.input")
+local inline_prompt = require("super_harness.ui.inline_prompt")
+local cheatsheet = require("super_harness.ui.cheatsheet")
 local hud = require("super_harness.ui.hud")
 local transcript = require("super_harness.ui.transcript")
 local approval = require("super_harness.ui.approval")
 local changes_sidebar = require("super_harness.ui.changes_sidebar")
 local statusline = require("super_harness.ui.statusline")
+local worktree = require("super_harness.worktree")
+local verify = require("super_harness.verify")
+local session_store = require("super_harness.session_store")
 local keymaps = require("super_harness.utils.keymaps")
 
 local M = {}
@@ -73,6 +78,10 @@ function M.reload(opts)
   pcall(approval.close)
   pcall(changes_sidebar.close)
   pcall(input.close, { keep_draft = false })
+  pcall(inline_prompt.clear_all)
+  pcall(cheatsheet.close)
+  pcall(worktree.close)
+  pcall(verify.stop_loop)
   pcall(diffsplit.close)
   pcall(inline.clear_all)
   if not keep_sessions then
@@ -179,6 +188,47 @@ function M.pick_slash()
   picker.pick_slash()
 end
 
+function M.next_session()
+  return backends.cycle(1)
+end
+
+function M.prev_session()
+  return backends.cycle(-1)
+end
+
+function M.save_sessions(cwd)
+  return session_store.save(cwd)
+end
+
+function M.restore_sessions(cwd)
+  return session_store.restore(cwd)
+end
+
+function M.inline_edit(opts)
+  return inline_prompt.open(opts)
+end
+
+function M.arena()
+  return worktree.open_arena_ui()
+end
+
+function M.verify(opts)
+  return verify.verify_and_fix(opts)
+end
+
+function M.verify_loop(opts)
+  return verify.start_loop(opts)
+end
+
+function M.stop_verify_loop()
+  verify.stop_loop()
+  log.info("Stopped TDD verify loop.")
+end
+
+function M.help()
+  return cheatsheet.open()
+end
+
 -- =============================================================================
 -- Prompting, Context Injection & Tray
 -- =============================================================================
@@ -243,6 +293,14 @@ function M.send_context(kind, opts)
     item = context.collect_buffers()
   elseif kind == "quickfix" then
     item = context.collect_quickfix()
+  elseif kind == "term" or kind == "terminal" then
+    item = context.collect_terminal_output()
+  elseif kind == "log" or kind == "git_log" then
+    item = context.collect_git_log()
+  elseif kind == "test" or kind == "last_test" then
+    item = context.collect_last_test()
+  elseif kind == "img" or kind == "image" then
+    item = context.collect_clipboard_image()
   elseif kind == "changes" then
     item = context.collect_prompt_changes({ cwd = opts.cwd })
   else

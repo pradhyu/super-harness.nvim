@@ -1,5 +1,21 @@
-#!/usr/bin/env sh
-# Single-executable $EDITOR / $VISUAL wrapper for SuperHarness / nvim-cli.
-# Opens the target file in the host Neovim instance and blocks until :wq / :q.
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$SCRIPT_DIR/nvim-cli" edit --wait "$@"
+#!/usr/bin/env -S nvim -l
+-- Pure LuaJIT $EDITOR / $VISUAL wrapper for super-harness.nvim / nvim-cli.
+-- Opens the target file in the host Neovim instance and blocks until :wq / :q.
+
+local script = debug.getinfo(1, "S").source:sub(2)
+local dir = vim.fn.fnamemodify(script, ":p:h")
+local cli = dir .. "/nvim-cli"
+
+local argv = { cli, "edit", "--wait" }
+for i = 1, #_G.arg do
+  table.insert(argv, _G.arg[i])
+end
+
+local res = vim.system(argv, { text = false }):wait()
+if res.stdout and #res.stdout > 0 then
+  io.stdout:write(res.stdout)
+end
+if res.stderr and #res.stderr > 0 then
+  io.stderr:write(res.stderr)
+end
+os.exit(res.code or 0)
