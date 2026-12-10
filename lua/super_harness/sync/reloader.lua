@@ -7,6 +7,7 @@ local M = {}
 M._last_flush_time = nil
 M._in_check = false
 M._notified_conflicts = {}
+M._conflict_tab = nil
 
 --- Pre-prompt auto-flush: safely save modified file-backed buffers before agent runs
 ---@return integer saved_count
@@ -32,7 +33,8 @@ function M.flush_modified()
   return saved
 end
 
---- Open a side-by-side conflict resolution diff (unsaved buffer vs new disk file)
+--- Open a side-by-side conflict resolution diff (unsaved buffer vs new disk file),
+--- reusing a single conflict tab and guarding against autocmd recursion.
 ---@param bufnr integer
 function M.open_conflict_diff(bufnr)
   local path = vim.api.nvim_buf_get_name(bufnr)
@@ -43,24 +45,49 @@ function M.open_conflict_diff(bufnr)
   local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local ft = vim.bo[bufnr].filetype
 
-  vim.cmd("tabnew")
-  local left = vim.api.nvim_get_current_buf()
-  vim.bo[left].buftype = "nofile"
-  vim.bo[left].bufhidden = "wipe"
-  vim.bo[left].filetype = ft
-  vim.api.nvim_buf_set_lines(left, 0, -1, false, buf_lines)
-  pcall(vim.api.nvim_buf_set_name, left, "super_harness://unsaved/" .. git.rel_path(path))
+  -- Close any previous SuperHarness conflict tab so conflict resolution never accumulates tabs
+  if M._conflict_tab and vim.api.nvim_tabpage_is_valid(M._conflict_tab) then
+    if #vim.api.nvim_list_tabpages() > 1 then
+      local cur_tab = vim.api.nvim_get_current_tabpage()
+      pcall(vim.api.nvim_set_current_tabpage, M._conflict_tab)
+      pcall(vim.cmd, "noautocmd tabclose")
+      if vim.api.nvim_tabpage_is_valid(cur_tab) then
+        pcall(vim.api.nvim_set_current_tabpage, cur_tab)
+      end
+    end
+  end
+  M._conflict_tab = nil
 
-  vim.cmd("vsplit")
-  local right = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_win_set_buf(0, right)
-  vim.bo[right].buftype = "nofile"
-  vim.bo[right].bufhidden = "wipe"
-  vim.bo[right].filetype = ft
-  vim.api.nvim_buf_set_lines(right, 0, -1, false, disk_lines)
-  pcall(vim.api.nvim_buf_set_name, right, "super_harness://disk/" .. git.rel_path(path))
+  local prev_in_check = M._in_check
+  M._in_check = true
+  pcall(function()
+    vim.cmd("noautocmd tabnew")
+    M._conflict_tab = vim.api.nvim_get_current_tabpage()
+    local left = vim.api.nvim_get_current_buf()
+    vim.bo[left].buftype = "nofile"
+    vim.bo[left].bufhidden = "wipe"
+    vim.bo[left].swapfile = false
+    vim.bo[left].buflisted = false
+    vim.bo[left].filetype = ft
+    vim.b[left].super_harness_buf = true
+    vim.api.nvim_buf_set_lines(left, 0, -1, false, buf_lines)
+    pcall(vim.api.nvim_buf_set_name, left, "super_harness://unsaved/" .. git.rel_path(path))
 
-  vim.cmd("windo diffthis")
+    vim.cmd("noautocmd vsplit")
+    local right = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_win_set_buf(0, right)
+    vim.bo[right].buftype = "nofile"
+    vim.bo[right].bufhidden = "wipe"
+    vim.bo[right].swapfile = false
+    vim.bo[right].buflisted = false
+    vim.bo[right].filetype = ft
+    vim.b[right].super_harness_buf = true
+    vim.api.nvim_buf_set_lines(right, 0, -1, false, disk_lines)
+    pcall(vim.api.nvim_buf_set_name, right, "super_harness://disk/" .. git.rel_path(path))
+
+    vim.cmd("windo diffthis")
+  end)
+  M._in_check = prev_in_check
 end
 
 --- Safely reload unmodified buffers while preserving cursor/view/folds, and guard unsaved conflicts
