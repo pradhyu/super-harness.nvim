@@ -16,10 +16,15 @@ M._ns_target = vim.api.nvim_create_namespace("super_harness_inline_target")
 M._ns_busy = vim.api.nvim_create_namespace("super_harness_inline_busy")
 M._active_jobs = {} -- sess_id -> { buf, start_line, end_line, timer, label }
 M._augroup = nil
+M._hl_ready = false
 
 local SPINNER = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 
 local function setup_highlights()
+  if M._hl_ready then
+    return
+  end
+  M._hl_ready = true
   vim.api.nvim_set_hl(0, "SuperHarnessInlineTarget", { link = "CursorLine", default = true })
   vim.api.nvim_set_hl(0, "SuperHarnessInlineBusy", { link = "DiagnosticInfo", default = true })
 end
@@ -78,24 +83,31 @@ local function ensure_idle_hook()
   })
 end
 
-local function start_busy_indicator(sess_id, buf, start_line, end_line, instruction)
+local function start_busy_indicator(sess, buf, start_line, end_line, instruction)
+  local sess_id = type(sess) == "table" and sess.id or sess
+  -- Non-nvim_term backends (tmux/zellij) do not emit SuperHarnessIdle; skip spinning timer to avoid leaks
+  if type(sess) == "table" and sess.backend and sess.backend ~= "nvim_term" then
+    return
+  end
   ensure_idle_hook()
   stop_busy_indicator(sess_id)
   setup_highlights()
 
   local label = log.truncate((instruction or ""):gsub("\r?\n", " "), 48)
   local frame = 1
+  local extmark_id = nil
+  local max_frames = 600 -- ~108s safety cap so timer can never leak indefinitely
   local function render_frame()
-    if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    if not buf or not vim.api.nvim_buf_is_valid(buf) or frame > max_frames then
       stop_busy_indicator(sess_id)
       return
     end
-    vim.api.nvim_buf_clear_namespace(buf, M._ns_busy, 0, -1)
     local total = math.max(1, vim.api.nvim_buf_line_count(buf))
     local row0 = math.min(math.max(0, start_line - 1), total - 1)
     local icon = SPINNER[((frame - 1) % #SPINNER) + 1]
     frame = frame + 1
-    pcall(vim.api.nvim_buf_set_extmark, buf, M._ns_busy, row0, 0, {
+    local ok, id = pcall(vim.api.nvim_buf_set_extmark, buf, M._ns_busy, row0, 0, {
+      id = extmark_id,
       virt_lines = {
         {
           {
@@ -107,12 +119,15 @@ local function start_busy_indicator(sess_id, buf, start_line, end_line, instruct
       virt_lines_above = true,
       priority = 30,
     })
+    if ok and id then
+      extmark_id = id
+    end
   end
 
   render_frame()
   local timer = uv and uv.new_timer and uv.new_timer()
   if timer then
-    timer:start(120, 120, vim.schedule_wrap(render_frame))
+    timer:start(180, 180, vim.schedule_wrap(render_frame))
   end
 
   M._active_jobs[sess_id] = {
@@ -143,6 +158,10 @@ function M.clear_all()
   M.close()
   for sid, _ in pairs(vim.deepcopy(M._active_jobs)) do
     stop_busy_indicator(sid)
+  end
+  if M._augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, M._augroup)
+    M._augroup = nil
   end
 end
 
@@ -247,7 +266,11 @@ function M.open(opts)
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
 
-  -- Auto-grow height up to 6 lines as user types multiline instructions
+  -- Prefetch project files asynchronously so Insert-mode `@` completion never blocks
+  input.prefetch_project_files_async(active and active.cwd or nil)
+
+  -- Auto-grow height up to 6 lines as user types multiline instructions (skip when unchanged)
+  local last_height = 2
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     buffer = buf,
     callback = function()
@@ -255,29 +278,65 @@ function M.open(opts)
         return
       end
       local n = math.min(6, math.max(2, vim.api.nvim_buf_line_count(buf)))
-      pcall(vim.api.nvim_win_set_height, win, n)
+      if n ~= last_height then
+        last_height = n
+        pcall(vim.api.nvim_win_set_height, win, n)
+      end
     end,
   })
 
-  -- Live @ completion in mini-bar
+  -- Live @ completion in mini-bar (debounced & non-blocking)
+  local comp_timer = nil
+  local function run_completion()
+    if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) or vim.fn.mode() ~= "i" then
+      return
+    end
+    local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+    local before = line:sub(1, col)
+    local s_at = before:find("@[%w_%.%-%/]*$")
+    if s_at then
+      local items = input.get_completions(before:sub(s_at), {
+        adapter = adapter,
+        cwd = active and active.cwd or nil,
+        non_blocking = true,
+      })
+      if #items > 0 then
+        pcall(function()
+          vim.bo[buf].completeopt = "menuone,noselect,noinsert"
+        end)
+        pcall(vim.fn.complete, s_at, items)
+      end
+    end
+  end
+
   vim.api.nvim_create_autocmd("TextChangedI", {
     buffer = buf,
     callback = function()
-      if not vim.api.nvim_win_is_valid(win) or vim.fn.mode() ~= "i" then
-        return
-      end
-      local row, col = unpack(vim.api.nvim_win_get_cursor(win))
-      local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
-      local before = line:sub(1, col)
-      local s_at = before:find("@[%w_%.%-%/]*$")
-      if s_at then
-        local items = input.get_completions(before:sub(s_at), { adapter = adapter, cwd = active and active.cwd or nil })
-        if #items > 0 then
-          pcall(function()
-            vim.bo[buf].completeopt = "menuone,noselect,noinsert"
-          end)
-          pcall(vim.fn.complete, s_at, items)
+      if uv and uv.new_timer then
+        if not comp_timer then
+          comp_timer = uv.new_timer()
         end
+        if comp_timer then
+          comp_timer:stop()
+          comp_timer:start(60, 0, vim.schedule_wrap(run_completion))
+          return
+        end
+      end
+      run_completion()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if comp_timer then
+        pcall(function()
+          comp_timer:stop()
+          comp_timer:close()
+        end)
+        comp_timer = nil
       end
     end,
   })
@@ -300,7 +359,7 @@ function M.open(opts)
     if ok then
       local live_sess = state.get_active()
       if live_sess then
-        start_busy_indicator(live_sess.id, source_buf, item.start_line, item.end_line, instruction)
+        start_busy_indicator(live_sess, source_buf, item.start_line, item.end_line, instruction)
       end
     else
       log.error("Inline edit failed: " .. tostring(err))

@@ -17,6 +17,16 @@ M._buf = nil
 M._win = nil
 M._tab = "sessions"
 M._line_map = {}
+M._cached_changed = nil
+
+function M.refresh_changed_async()
+  review.get_changed_files_async(nil, function(files)
+    M._cached_changed = files
+    if M._buf and vim.api.nvim_buf_is_valid(M._buf) then
+      M.render({ skip_git_refresh = true })
+    end
+  end)
+end
 
 function M.close()
   if M._win and vim.api.nvim_win_is_valid(M._win) then
@@ -30,7 +40,8 @@ function M.close()
   M._line_map = {}
 end
 
-function M.render()
+function M.render(opts)
+  opts = opts or {}
   if not M._buf or not vim.api.nvim_buf_is_valid(M._buf) then
     return
   end
@@ -38,7 +49,10 @@ function M.render()
   local icons = config.options.ui.icons or {}
   local sess_list = state.list()
   local tray_list = context.tray_list()
-  local changed = review.get_changed_files()
+  local changed = M._cached_changed or review.get_cached_changed_files() or {}
+  if not opts.skip_git_refresh then
+    M.refresh_changed_async()
+  end
   local comments = review.list_comments()
 
   local function tab_lbl(key, num, name, count)

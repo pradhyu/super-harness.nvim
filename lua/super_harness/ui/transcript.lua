@@ -16,6 +16,27 @@ M._visible_turns = {}
 M._filter = nil
 M._source_label = ""
 M._last_opts = {}
+M._jsonl_cache = {} -- key -> { sec, nsec, size, turns }
+
+local function get_cached_jsonl(kind, filepath, parser)
+  if not filepath or filepath == "" then
+    return {}
+  end
+  local st = uv and uv.fs_stat and uv.fs_stat(filepath)
+  if st then
+    local sec = st.mtime and st.mtime.sec or 0
+    local nsec = st.mtime and st.mtime.nsec or 0
+    local key = kind .. ":" .. filepath
+    local cached = M._jsonl_cache[key]
+    if cached and cached.sec == sec and cached.nsec == nsec and cached.size == st.size then
+      return cached.turns
+    end
+    local turns = parser(filepath)
+    M._jsonl_cache[key] = { sec = sec, nsec = nsec, size = st.size, turns = turns }
+    return turns
+  end
+  return parser(filepath)
+end
 
 local function turn_key(turn)
   return string.format("%s|%s", tostring(turn.id or ""), (turn.question or ""):sub(1, 80))
@@ -303,6 +324,8 @@ function M.record_question(sess, question)
     id = #sess.turns + 1,
     question = q,
     answer = "",
+    _chunks = {},
+    _chunks_bytes = 0,
     started_at = os.time(),
     completed_at = nil,
     collapsed = false,
@@ -318,7 +341,25 @@ function M.record_question(sess, question)
   return turn
 end
 
---- Append stripped agent output chunk to the active turn
+local MAX_STREAM_CHUNKS = 2000
+local MAX_STREAM_BYTES = 512 * 1024
+
+--- Materialize chunked streaming output into turn.answer (O(N) instead of O(N^2) string concat)
+---@param turn table
+local function materialize_turn_answer(turn)
+  if turn and turn._chunks and #turn._chunks > 0 then
+    local joined = table.concat(turn._chunks, "\n")
+    if turn.answer and turn.answer ~= "" then
+      turn.answer = turn.answer .. "\n" .. joined
+    else
+      turn.answer = joined
+    end
+    turn._chunks = {}
+    turn._chunks_bytes = 0
+  end
+end
+
+--- Append stripped agent output chunk to the active turn (O(1) buffered append)
 ---@param sess SuperHarnessSession
 ---@param chunk string
 function M.append_answer(sess, chunk)
@@ -330,11 +371,13 @@ function M.append_answer(sess, chunk)
     return
   end
   local turn = sess._active_turn
-  if turn.answer == "" then
-    turn.answer = clean
-  else
-    turn.answer = turn.answer .. "\n" .. clean
+  turn._chunks = turn._chunks or {}
+  turn._chunks_bytes = turn._chunks_bytes or 0
+  if #turn._chunks >= MAX_STREAM_CHUNKS or (turn._chunks_bytes + #clean) > MAX_STREAM_BYTES then
+    return
   end
+  table.insert(turn._chunks, clean)
+  turn._chunks_bytes = turn._chunks_bytes + #clean
 end
 
 --- Mark the active turn as finished and refresh the transcript view if open
@@ -343,6 +386,7 @@ function M.finish_turn(sess)
   if not sess or not sess._active_turn then
     return
   end
+  materialize_turn_answer(sess._active_turn)
   sess._active_turn.completed_at = os.time()
   sess._active_turn = nil
   if M.is_open() then
@@ -373,33 +417,36 @@ function M.collect_turns(opts)
     if (not adapter_name) or adapter_name == "antigravity" then
       local latest = M.find_latest_antigravity_transcript(opts.brain_dir)
       if latest then
-        local agy_turns = M.parse_antigravity_jsonl(latest)
+        local agy_turns = get_cached_jsonl("agy", latest, M.parse_antigravity_jsonl)
         if #agy_turns > 0 then
-          turns = agy_turns
+          turns = vim.deepcopy(agy_turns)
           label = sess and sess.id or "Antigravity"
         end
       end
     elseif adapter_name == "claude" then
       local latest = M.find_latest_claude_transcript(opts.claude_dir)
       if latest then
-        local claude_turns = M.parse_claude_jsonl(latest)
+        local claude_turns = get_cached_jsonl("claude", latest, M.parse_claude_jsonl)
         if #claude_turns > 0 then
-          turns = claude_turns
+          turns = vim.deepcopy(claude_turns)
           label = sess and sess.id or "Claude Code"
         end
       end
     elseif adapter_name == "codex" then
       local latest = M.find_latest_codex_transcript(opts.codex_dir)
       if latest then
-        local codex_turns = M.parse_codex_jsonl(latest)
+        local codex_turns = get_cached_jsonl("codex", latest, M.parse_codex_jsonl)
         if #codex_turns > 0 then
-          turns = codex_turns
+          turns = vim.deepcopy(codex_turns)
           label = sess and sess.id or "Codex"
         end
       end
     end
 
     if #turns == 0 and sess and sess.turns and #sess.turns > 0 then
+      for _, t in ipairs(sess.turns) do
+        materialize_turn_answer(t)
+      end
       turns = vim.deepcopy(sess.turns)
       label = sess.id
     elseif #turns == 0 and sess then

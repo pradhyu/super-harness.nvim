@@ -36,9 +36,14 @@ function M.error(msg)
   M.notify(msg, vim.log.levels.ERROR)
 end
 
+local _cached_ancestors = nil
+
 --- Walk /proc/<pid>/stat to collect ancestor PIDs of the current Neovim process (Linux)
 ---@return table<integer, boolean>
 local function get_ancestor_pids()
+  if _cached_ancestors then
+    return _cached_ancestors
+  end
   local pids = {}
   local cur = vim.fn.getpid()
   for _ = 1, 16 do
@@ -54,6 +59,7 @@ local function get_ancestor_pids()
     local rest = lines[1]:match("%)%s+%S+%s+(%d+)")
     cur = tonumber(rest)
   end
+  _cached_ancestors = pids
   return pids
 end
 
@@ -242,6 +248,60 @@ function M.write_json(filepath, data)
   end
   local wok = pcall(vim.fn.writefile, { encoded }, filepath)
   return wok
+end
+
+--- Write JSON file asynchronously using libuv (never blocks the UI main loop)
+---@param filepath string
+---@param data table
+---@param cb? fun(ok: boolean)
+function M.write_json_async(filepath, data, cb)
+  local uv = vim.uv or vim.loop
+  if not uv or not uv.fs_open then
+    local ok = M.write_json(filepath, data)
+    if cb then
+      vim.schedule(function()
+        pcall(cb, ok)
+      end)
+    end
+    return
+  end
+  if not M.ensure_dir(filepath) then
+    if cb then
+      vim.schedule(function()
+        pcall(cb, false)
+      end)
+    end
+    return
+  end
+  local ok, encoded = pcall(vim.json.encode, data)
+  if not ok then
+    if cb then
+      vim.schedule(function()
+        pcall(cb, false)
+      end)
+    end
+    return
+  end
+  local payload = encoded .. "\n"
+  uv.fs_open(filepath, "w", 420, function(open_err, fd)
+    if open_err or not fd then
+      if cb then
+        vim.schedule(function()
+          pcall(cb, false)
+        end)
+      end
+      return
+    end
+    uv.fs_write(fd, payload, 0, function(write_err)
+      uv.fs_close(fd, function()
+        if cb then
+          vim.schedule(function()
+            pcall(cb, write_err == nil)
+          end)
+        end
+      end)
+    end)
+  end)
 end
 
 --- Estimate LLM tokens (~4 chars per token)

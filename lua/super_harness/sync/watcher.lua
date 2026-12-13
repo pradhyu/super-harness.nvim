@@ -6,10 +6,12 @@ local uv = vim.uv or vim.loop
 
 ---@type table<string, any> dir -> uv_fs_event_t
 M._handles = {}
+M._handle_count = 0
 ---@type table<string, fun(dir:string, filename:string|nil)> dir -> callback
 M._callbacks = {}
 ---@type any
 M._debounce_timer = nil
+M._pending_event = nil
 
 local DEFAULT_IGNORE = {
   [".git"] = true,
@@ -32,11 +34,25 @@ local function normalize_dir(dir)
   if not dir or dir == "" then
     return ""
   end
-  local p = vim.fn.fnamemodify(dir, ":p")
+  local p = dir
+  if p:sub(1, 1) ~= "/" then
+    p = vim.fn.fnamemodify(dir, ":p")
+  end
   if #p > 1 and p:sub(-1) == "/" then
-    p = p:sub(1, -2)
+    p = p:gsub("/+$", "")
+    if p == "" then
+      p = "/"
+    end
   end
   return p
+end
+
+local function is_dir(path)
+  if uv and uv.fs_stat then
+    local st = uv.fs_stat(path)
+    return st ~= nil and st.type == "directory"
+  end
+  return vim.fn.isdirectory(path) == 1
 end
 
 --- Start watching a single directory with libuv fs_event
@@ -50,7 +66,7 @@ function M.watch(dir, on_change, opts)
     return false
   end
   local norm = normalize_dir(dir)
-  if norm == "" or vim.fn.isdirectory(norm) ~= 1 then
+  if norm == "" or not is_dir(norm) then
     return false
   end
   if M._handles[norm] then
@@ -58,7 +74,7 @@ function M.watch(dir, on_change, opts)
   end
 
   local max_watches = opts.max_watches or 256
-  if vim.tbl_count(M._handles) >= max_watches then
+  if M._handle_count >= max_watches then
     return false
   end
 
@@ -93,26 +109,21 @@ function M.watch(dir, on_change, opts)
         end
       end
 
-      -- Debounce rapid multi-file writes from agents
-      if M._debounce_timer then
-        pcall(function()
-          M._debounce_timer:stop()
-          M._debounce_timer:close()
-        end)
-        M._debounce_timer = nil
+      -- Reuse a single libuv timer handle to debounce rapid multi-file writes from agents
+      M._pending_event = { cb = on_change, dir = norm, filename = filename }
+      if not M._debounce_timer then
+        M._debounce_timer = uv.new_timer()
       end
-      local t = uv.new_timer()
-      if t then
-        M._debounce_timer = t
-        t:start(120, 0, function()
-          pcall(function()
-            t:stop()
-            t:close()
-          end)
-          M._debounce_timer = nil
-          vim.schedule(function()
-            pcall(on_change, norm, filename)
-          end)
+      if M._debounce_timer then
+        M._debounce_timer:stop()
+        M._debounce_timer:start(120, 0, function()
+          local ev = M._pending_event
+          M._pending_event = nil
+          if ev then
+            vim.schedule(function()
+              pcall(ev.cb, ev.dir, ev.filename)
+            end)
+          end
         end)
       end
     end)
@@ -127,6 +138,7 @@ function M.watch(dir, on_change, opts)
   end
 
   M._handles[norm] = handle
+  M._handle_count = M._handle_count + 1
   return true
 end
 
@@ -138,7 +150,7 @@ end
 function M.watch_recursive(root, on_change, opts)
   opts = opts or {}
   local norm_root = normalize_dir(root)
-  if norm_root == "" or vim.fn.isdirectory(norm_root) ~= 1 then
+  if norm_root == "" or not is_dir(norm_root) then
     return false
   end
 
@@ -151,7 +163,7 @@ function M.watch_recursive(root, on_change, opts)
   local head = 1
 
   while head <= #queue do
-    if vim.tbl_count(M._handles) >= max_watches then
+    if M._handle_count >= max_watches then
       break
     end
     local item = queue[head]
@@ -199,8 +211,8 @@ function M.watch_buffer(bufnr, on_change)
   if not name or name == "" then
     return false
   end
-  local parent = vim.fn.fnamemodify(name, ":p:h")
-  if parent == "" or vim.fn.isdirectory(parent) ~= 1 then
+  local parent = name:match("^(.+)/[^/]+$") or vim.fn.fnamemodify(name, ":p:h")
+  if parent == "" or not is_dir(parent) then
     return false
   end
   return M.watch(parent, on_change, { auto_watch_subdirs = false, max_watches = 384 })
@@ -210,7 +222,8 @@ end
 ---@param dir string
 function M.unwatch(dir)
   local norm = normalize_dir(dir)
-  local h = M._handles[norm] or M._handles[dir]
+  local key = M._handles[norm] and norm or (M._handles[dir] and dir or nil)
+  local h = key and M._handles[key] or nil
   if h then
     pcall(function()
       h:stop()
@@ -220,6 +233,7 @@ function M.unwatch(dir)
     M._handles[dir] = nil
     M._callbacks[norm] = nil
     M._callbacks[dir] = nil
+    M._handle_count = math.max(0, M._handle_count - 1)
   end
 end
 
@@ -232,6 +246,7 @@ function M.stop_all()
     end)
     M._debounce_timer = nil
   end
+  M._pending_event = nil
   for dir, h in pairs(M._handles) do
     pcall(function()
       h:stop()
@@ -239,6 +254,7 @@ function M.stop_all()
     end)
     M._handles[dir] = nil
   end
+  M._handle_count = 0
   M._callbacks = {}
 end
 

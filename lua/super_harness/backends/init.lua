@@ -357,7 +357,11 @@ function M.send(text, opts)
       context.record_history(final_text, sess.adapter.name)
     end
     local ok_cs, changes_sidebar = pcall(require, "super_harness.ui.changes_sidebar")
-    if ok_cs and changes_sidebar.sync_update then
+    if ok_cs and changes_sidebar.sync_update_async then
+      vim.schedule(function()
+        changes_sidebar.sync_update_async(sess.cwd)
+      end)
+    elseif ok_cs and changes_sidebar.sync_update then
       vim.schedule(function()
         changes_sidebar.sync_update(sess.cwd)
       end)

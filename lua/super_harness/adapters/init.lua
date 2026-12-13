@@ -5,10 +5,25 @@ local aider = require("super_harness.adapters.aider")
 local goose = require("super_harness.adapters.goose")
 local custom = require("super_harness.adapters.custom")
 
+local uv = vim.uv or vim.loop
+
 local M = {}
 
 ---@type table<string, table>
 M.runtime_registry = {}
+M._exec_cache = {} -- bin -> { ok = boolean, ts = ms }
+local EXEC_CACHE_TTL_MS = 30000
+
+local function now_ms()
+  if uv and uv.now then
+    return uv.now()
+  end
+  return os.time() * 1000
+end
+
+function M.invalidate_cache()
+  M._exec_cache = {}
+end
 
 local function normalize(name, spec)
   local a = vim.deepcopy(spec or {})
@@ -96,12 +111,22 @@ function M.get(name, allow_adhoc)
   return nil
 end
 
---- Check whether an adapter's binary is executable on $PATH
+--- Check whether an adapter's binary is executable on $PATH (TTL-cached to avoid repeated $PATH scans)
 ---@param adapter table|string
 ---@return boolean
 function M.is_installed(adapter)
   local a = type(adapter) == "string" and M.get(adapter, true) or adapter
-  return a ~= nil and a.bin ~= nil and vim.fn.executable(a.bin) == 1
+  if not a or not a.bin then
+    return false
+  end
+  local ts = now_ms()
+  local cached = M._exec_cache[a.bin]
+  if cached and (ts - cached.ts) < EXEC_CACHE_TTL_MS then
+    return cached.ok
+  end
+  local ok = vim.fn.executable(a.bin) == 1
+  M._exec_cache[a.bin] = { ok = ok, ts = ts }
+  return ok
 end
 
 --- Detect all installed adapters ordered by preferred_order

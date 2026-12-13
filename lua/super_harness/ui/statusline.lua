@@ -27,8 +27,9 @@ local STATE_HL = {
   exited = "Comment",
 }
 
+local uv = vim.uv or vim.loop
+
 local function spinner_frame()
-  local uv = vim.uv or vim.loop
   local ms = (uv and uv.now and uv.now()) or (os.time() * 1000)
   local idx = (math.floor(ms / 120) % #SPINNER_FRAMES) + 1
   return SPINNER_FRAMES[idx]
@@ -43,8 +44,9 @@ function M.info()
   end
   local bg_attention = 0
   local total_queued = 0
-  for _, s in ipairs(state.list()) do
-    if s.state ~= "exited" then
+  for _, id in ipairs(state.order or {}) do
+    local s = state.sessions[id]
+    if s and s.state ~= "exited" then
       if s.id ~= active.id and s.state == "awaiting_input" then
         bg_attention = bg_attention + 1
       end
@@ -86,22 +88,19 @@ function M.get()
   }
 
   local meta = M.info()
-  if meta and meta.bg_attention_count > 0 then
-    table.insert(parts, string.format("%s%d", icons.awaiting_input or "▲", meta.bg_attention_count))
-  end
-
-  if meta and meta.queued_count > 0 then
-    table.insert(parts, string.format("%s%d", icons.queue or "Q:", meta.queued_count))
-  end
-
-  local tray_n = #context.tray_list()
-  if tray_n > 0 then
-    table.insert(parts, string.format("%s%d", icons.tray or "T:", tray_n))
-  end
-
-  local comment_n = #review.list_comments()
-  if comment_n > 0 then
-    table.insert(parts, string.format("%s%d", icons.comment or "C:", comment_n))
+  if meta then
+    if meta.bg_attention_count > 0 then
+      table.insert(parts, string.format("%s%d", icons.awaiting_input or "▲", meta.bg_attention_count))
+    end
+    if meta.queued_count > 0 then
+      table.insert(parts, string.format("%s%d", icons.queue or "Q:", meta.queued_count))
+    end
+    if meta.tray_count > 0 then
+      table.insert(parts, string.format("%s%d", icons.tray or "T:", meta.tray_count))
+    end
+    if meta.comment_count > 0 then
+      table.insert(parts, string.format("%s%d", icons.comment or "C:", meta.comment_count))
+    end
   end
 
   return table.concat(parts, " ")

@@ -12,6 +12,7 @@ M._win = nil
 M._diff_buf = nil
 M._diff_win = nil
 M._line_map = {}
+M._last_rendered_key = nil
 
 --- Check if the Changes Sidebar window is currently open
 ---@return boolean
@@ -52,6 +53,7 @@ function M.close()
   end
   M._buf = nil
   M._line_map = {}
+  M._last_rendered_key = nil
 end
 
 --- Build unified git diff lines for a single changed file (never opens the file as a buffer)
@@ -67,6 +69,24 @@ function M.get_file_git_diff(file_entry)
   local rel_path = file_entry.rel_path or (root and git.rel_path(abs_path, root)) or abs_path
 
   if root then
+    -- Fast path for untracked files: skip wasted `git diff` / `git diff --cached` calls
+    if file_entry.status == "??" and vim.fn.filereadable(abs_path) == 1 then
+      local ok_r, raw_lines = pcall(vim.fn.readfile, abs_path)
+      if ok_r and type(raw_lines) == "table" then
+        local out_lines = {
+          "diff --git a/" .. rel_path .. " b/" .. rel_path,
+          "new file",
+          "--- /dev/null",
+          "+++ b/" .. rel_path,
+          string.format("@@ -0,0 +1,%d @@", #raw_lines),
+        }
+        for _, l in ipairs(raw_lines) do
+          table.insert(out_lines, "+" .. l)
+        end
+        return out_lines
+      end
+    end
+
     -- 1. Unstaged working-tree diff
     local out, code = log.system({ "git", "-C", root, "diff", "--no-color", "--", rel_path })
     if code == 0 and out and vim.trim(out) ~= "" then
@@ -274,6 +294,12 @@ function M.render()
   table.insert(lines, " a Accept | r Revert | U Rewind")
   table.insert(lines, " D Split  | za Fold")
   table.insert(lines, " R Refresh | q Close")
+
+  local rendered_key = table.concat(lines, "\n")
+  if rendered_key == M._last_rendered_key then
+    return
+  end
+  M._last_rendered_key = rendered_key
 
   vim.bo[M._buf].modifiable = true
   vim.api.nvim_buf_set_lines(M._buf, 0, -1, false, lines)
@@ -505,22 +531,56 @@ end
 --- Refresh tracked prompt changes and update/auto-open the sidebar when enabled
 ---@param cwd? string
 function M.sync_update(cwd)
+  local cfg = (config.options.ui and config.options.ui.changes_sidebar) or {}
+  local is_open = M.is_open()
+  local should_auto_open = cfg.enabled == true and cfg.auto_open ~= false
+  -- Short-circuit completely when sidebar is closed AND disabled (avoids wasted git status/diff & SHA-256 hashing!)
+  if not is_open and not should_auto_open then
+    return
+  end
+
   local turn = review.get_active_prompt_turn()
   if not turn then
-    if M.is_open() then
+    if is_open then
       M.render()
     end
     return
   end
 
   local files = review.refresh_prompt_changes(cwd or turn.cwd)
-  local cfg = (config.options.ui and config.options.ui.changes_sidebar) or {}
 
   if M.is_open() then
     M.render()
-  elseif cfg.enabled == true and cfg.auto_open ~= false and (#files > 0 or #review.get_prompt_turns() > 0) then
+  elseif should_auto_open and (#files > 0 or #review.get_prompt_turns() > 0) then
     M.open({ focus = false })
   end
+end
+
+--- Non-blocking async variant used by FS watchers, BufWritePost, SuperHarnessIdle, and backends.send
+---@param cwd? string
+function M.sync_update_async(cwd)
+  local cfg = (config.options.ui and config.options.ui.changes_sidebar) or {}
+  local is_open = M.is_open()
+  local should_auto_open = cfg.enabled == true and cfg.auto_open ~= false
+  if not is_open and not should_auto_open then
+    return
+  end
+
+  local turn = review.get_active_prompt_turn()
+  if not turn then
+    if is_open then
+      M.render()
+    end
+    return
+  end
+
+  review.refresh_prompt_changes_async(cwd or turn.cwd, function(files)
+    if M.is_open() then
+      M.render()
+    elseif should_auto_open and (#files > 0 or #review.get_prompt_turns() > 0) then
+      M.open({ focus = false })
+    end
+  end)
 end
 
 return M

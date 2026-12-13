@@ -3,9 +3,17 @@ if vim.g.loaded_super_harness == 1 then
 end
 vim.g.loaded_super_harness = 1
 
-local sh = require("super_harness")
-local adapters = require("super_harness.adapters")
-local log = require("super_harness.utils.log")
+local function get_sh()
+  return require("super_harness")
+end
+
+local function get_adapters()
+  return require("super_harness.adapters")
+end
+
+local function get_log()
+  return require("super_harness.utils.log")
+end
 
 local SUBCOMMANDS = {
   "toggle",
@@ -67,6 +75,9 @@ end
 
 --- Unified :SuperHarness <subcommand> [...] router (matches SPEC.md Section 5.2)
 vim.api.nvim_create_user_command("SuperHarness", function(opts)
+  local sh = get_sh()
+  local adapters = get_adapters()
+  local log = get_log()
   local fargs = opts.fargs or {}
   local sub = (fargs[1] or "toggle"):lower()
   local r_opts = range_opts(opts)
@@ -255,6 +266,8 @@ end, {
   nargs = "*",
   range = true,
   complete = function(arg_lead, cmd_line)
+    local sh = get_sh()
+    local adapters = get_adapters()
     local parts = vim.split(cmd_line, "%s+", { trimempty = true })
     if #parts <= 2 and not cmd_line:match("%s$") then
       local pool = vim.deepcopy(SUBCOMMANDS)
@@ -297,5 +310,5 @@ end, {
 
 vim.api.nvim_create_user_command("SuperHarnessReload", function(cmd_opts)
   local keep = (cmd_opts.args or ""):lower() == "keep"
-  sh.reload({ keep_sessions = keep })
+  get_sh().reload({ keep_sessions = keep })
 end, { nargs = "?", desc = "Hot-reload super-harness.nvim without restarting Neovim (pass 'keep' to preserve live sessions)" })

@@ -1,6 +1,8 @@
 local log = require("super_harness.utils.log")
 local git = require("super_harness.context.git")
 
+local uv = vim.uv or vim.loop
+
 local M = {}
 
 ---@class SuperHarnessCheckpoint
@@ -9,6 +11,29 @@ local M = {}
 ---@field tree? string
 ---@field files? table<string, string[]>
 ---@field created_at integer
+---@field _blob_cache? table<string, string|false>
+---@field _lines_cache? table<string, string[]|false>
+---@field _blob_inflight? table<string, fun(lines:string[]|nil, existed:boolean)[]>
+
+--- Seed a temporary GIT_INDEX_FILE from the repository's real .git/index so `git add -A`
+--- reuses Git's mtime/inode stat cache (10x-100x faster on medium/large repos) without ever
+--- modifying the real index.
+---@param root string
+---@param tmp_idx string
+local function seed_temp_index(root, tmp_idx)
+  pcall(os.remove, tmp_idx)
+  if not uv or not uv.fs_copyfile then
+    return
+  end
+  local gd = git.git_dir(root)
+  if gd then
+    local real_idx = gd .. "/index"
+    local st = uv.fs_stat(real_idx)
+    if st and st.type == "file" then
+      pcall(uv.fs_copyfile, real_idx, tmp_idx)
+    end
+  end
+end
 
 --- Create a temporary git tree object capturing the full working tree (including untracked non-ignored files)
 --- WITHOUT touching the repository's real .git/index or creating commits/stashes.
@@ -16,7 +41,7 @@ local M = {}
 ---@return string|nil tree_sha
 local function write_shadow_tree(root)
   local tmp_idx = vim.fn.tempname()
-  pcall(os.remove, tmp_idx)
+  seed_temp_index(root, tmp_idx)
   local env = { GIT_INDEX_FILE = tmp_idx }
 
   local _, add_code = log.system({ "git", "-C", root, "add", "-A" }, { env = env, timeout = 8000 })
@@ -77,7 +102,18 @@ function M.capture(cwd)
   }
 end
 
---- Read raw file bytes from a git shadow-tree checkpoint
+local function split_blob_lines(raw)
+  if raw == "" then
+    return {}
+  end
+  local normalized = raw:gsub("\r\n", "\n")
+  if normalized:sub(-1) == "\n" then
+    normalized = normalized:sub(1, -2)
+  end
+  return vim.split(normalized, "\n", { plain = true })
+end
+
+--- Read raw file bytes from a git shadow-tree checkpoint (cached per immutable tree + rel_path; single git call)
 ---@param cp SuperHarnessCheckpoint
 ---@param rel_path string
 ---@return string|nil raw_bytes
@@ -85,17 +121,20 @@ local function read_blob(cp, rel_path)
   if not cp or cp.kind ~= "git_tree" or not cp.tree or not rel_path or rel_path == "" then
     return nil
   end
-  local _, exists_code = log.system({ "git", "-C", cp.root, "cat-file", "-e", cp.tree .. ":" .. rel_path })
-  if exists_code ~= 0 then
-    return nil
+  cp._blob_cache = cp._blob_cache or {}
+  local cached = cp._blob_cache[rel_path]
+  if cached ~= nil then
+    return cached or nil
   end
   local raw, code = log.system(
     { "git", "-C", cp.root, "cat-file", "blob", cp.tree .. ":" .. rel_path },
     { text = false, timeout = 5000 }
   )
   if code ~= 0 then
+    cp._blob_cache[rel_path] = false
     return nil
   end
+  cp._blob_cache[rel_path] = raw
   return raw
 end
 
@@ -109,22 +148,90 @@ function M.get_file_lines(cp, abs_path)
   end
   if cp.kind == "git_tree" and cp.tree then
     local rel = git.rel_path(abs_path, cp.root)
+    cp._lines_cache = cp._lines_cache or {}
+    local cached_lines = cp._lines_cache[rel]
+    if cached_lines ~= nil then
+      if cached_lines == false then
+        return nil, false
+      end
+      return cached_lines, true
+    end
     local raw = read_blob(cp, rel)
     if raw == nil then
+      cp._lines_cache[rel] = false
       return nil, false
     end
-    if raw == "" then
-      return {}, true
-    end
-    local normalized = raw:gsub("\r\n", "\n")
-    if normalized:sub(-1) == "\n" then
-      normalized = normalized:sub(1, -2)
-    end
-    return vim.split(normalized, "\n", { plain = true }), true
+    local lines = split_blob_lines(raw)
+    cp._lines_cache[rel] = lines
+    return lines, true
   elseif cp.kind == "snapshot" and cp.files and cp.files[abs_path] then
     return vim.deepcopy(cp.files[abs_path]), true
   end
   return nil, false
+end
+
+--- Asynchronous version of get_file_lines with immutable cache & single-flight deduplication
+---@param cp SuperHarnessCheckpoint
+---@param abs_path string
+---@param cb fun(lines: string[]|nil, existed: boolean)
+function M.get_file_lines_async(cp, abs_path, cb)
+  if not cp or not abs_path or abs_path == "" then
+    cb(nil, false)
+    return
+  end
+  if cp.kind == "git_tree" and cp.tree then
+    local rel = git.rel_path(abs_path, cp.root)
+    if rel == "" then
+      cb(nil, false)
+      return
+    end
+    cp._lines_cache = cp._lines_cache or {}
+    local cached_lines = cp._lines_cache[rel]
+    if cached_lines ~= nil then
+      if cached_lines == false then
+        cb(nil, false)
+      else
+        cb(cached_lines, true)
+      end
+      return
+    end
+    cp._blob_inflight = cp._blob_inflight or {}
+    if cp._blob_inflight[rel] then
+      table.insert(cp._blob_inflight[rel], cb)
+      return
+    end
+    cp._blob_inflight[rel] = { cb }
+    cp._blob_cache = cp._blob_cache or {}
+    log.system_async(
+      { "git", "-C", cp.root, "cat-file", "blob", cp.tree .. ":" .. rel },
+      { text = false, timeout = 5000 },
+      function(raw, code)
+        local lines = nil
+        local existed = false
+        if code == 0 and raw ~= nil then
+          cp._blob_cache[rel] = raw
+          lines = split_blob_lines(raw)
+          cp._lines_cache[rel] = lines
+          existed = true
+        else
+          cp._blob_cache[rel] = false
+          cp._lines_cache[rel] = false
+        end
+        local waiters = cp._blob_inflight and cp._blob_inflight[rel] or {}
+        if cp._blob_inflight then
+          cp._blob_inflight[rel] = nil
+        end
+        for _, w in ipairs(waiters) do
+          pcall(w, lines, existed)
+        end
+      end
+    )
+    return
+  elseif cp.kind == "snapshot" and cp.files and cp.files[abs_path] then
+    cb(vim.deepcopy(cp.files[abs_path]), true)
+    return
+  end
+  cb(nil, false)
 end
 
 --- Restore a single file back to its exact pre-turn checkpoint state (deletes file if newly created after checkpoint)

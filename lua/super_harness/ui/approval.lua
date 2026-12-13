@@ -14,8 +14,13 @@ M._checked = {}
 M._option_lines = {} -- option index -> 1-based buffer line
 M._line_to_option = {} -- 1-based buffer line -> option index
 M._ns = vim.api.nvim_create_namespace("super_harness_approval")
+M._hl_ready = false
 
 local function setup_highlights()
+  if M._hl_ready then
+    return
+  end
+  M._hl_ready = true
   vim.api.nvim_set_hl(0, "SuperHarnessApprovalTitle", { link = "DiagnosticWarn", default = true })
   vim.api.nvim_set_hl(0, "SuperHarnessApprovalBadge", { link = "DiagnosticInfo", default = true })
   vim.api.nvim_set_hl(0, "SuperHarnessApprovalQuestion", { link = "Title", default = true })
@@ -33,6 +38,10 @@ local BORDER_CHARS = {
   "│", "┃", "║", "╌", "╍", "┄", "┅", "┈", "┉",
   "▏", "▕", "-", "_", "=",
 }
+local BORDER_PATTERNS = {}
+for _, ch in ipairs(BORDER_CHARS) do
+  table.insert(BORDER_PATTERNS, vim.pesc(ch))
+end
 
 --- Strip box-drawing borders from a rendered TUI line (UTF-8 safe for LuaJIT)
 ---@param line string
@@ -64,8 +73,8 @@ local function is_border_only(line)
   if s == "" then
     return true
   end
-  for _, ch in ipairs(BORDER_CHARS) do
-    s = s:gsub(vim.pesc(ch), "")
+  for _, pat in ipairs(BORDER_PATTERNS) do
+    s = s:gsub(pat, "")
   end
   return vim.trim(s) == ""
 end

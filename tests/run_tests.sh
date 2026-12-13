@@ -12,6 +12,7 @@ TESTS=(
   "tests/test_backends_ui_spec.lua"
   "tests/test_nextgen_spec.lua"
   "tests/test_power_features_spec.lua"
+  "tests/test_performance_spec.lua"
 )
 
 echo "=============================================="

@@ -15,6 +15,8 @@ M._buf = nil
 M._win = nil
 M._draft = nil
 M._files_cache = { root = nil, ts = 0, files = {} }
+M._files_inflight = {} -- root -> boolean
+local FILES_CACHE_TTL_MS = 60000
 
 local BUILTIN_TOKENS = {
   { tok = "@file", desc = "Active file reference" },
@@ -77,18 +79,78 @@ local function fuzzy_score(haystack, needle)
   return math.max(1, 300 - gaps - math.floor(#h / 4))
 end
 
---- Collect project files (cached for 10s; uses git ls-files with uv.fs_scandir fallback)
+--- Asynchronously prefetch project files using `git ls-files` so Insert-mode `@` completion never blocks
 ---@param root? string
 ---@param max_files? integer
+---@param cb? fun(files: string[])
+function M.prefetch_project_files_async(root, max_files, cb)
+  local dir = root or git.project_root()
+  if not dir or dir == "" then
+    if cb then
+      cb({})
+    end
+    return
+  end
+  local ts = now_ms()
+  if M._files_cache.root == dir and (ts - M._files_cache.ts) < FILES_CACHE_TTL_MS then
+    if cb then
+      cb(M._files_cache.files)
+    end
+    return
+  end
+  if M._files_inflight[dir] then
+    return
+  end
+  local limit = max_files or 500
+  local git_root = git.git_root(dir)
+  if git_root then
+    M._files_inflight[dir] = true
+    log.system_async(
+      { "git", "-C", git_root, "ls-files", "--cached", "--others", "--exclude-standard" },
+      { timeout = 2500 },
+      function(out, code)
+        M._files_inflight[dir] = nil
+        if code == 0 and out and out ~= "" then
+          local files = {}
+          for line in out:gmatch("[^\r\n]+") do
+            if line ~= "" then
+              table.insert(files, line)
+              if #files >= limit then
+                break
+              end
+            end
+          end
+          M._files_cache = { root = dir, ts = now_ms(), files = files }
+          if cb then
+            cb(files)
+          end
+        end
+      end
+    )
+  end
+end
+
+--- Collect project files (cached for 60s; uses git ls-files with uv.fs_scandir fallback)
+---@param root? string
+---@param max_files? integer
+---@param opts? { non_blocking?: boolean }
 ---@return string[]
-function M.collect_project_files(root, max_files)
+function M.collect_project_files(root, max_files, opts)
   local dir = root or git.project_root()
   if not dir or dir == "" then
     return {}
   end
   local ts = now_ms()
-  if M._files_cache.root == dir and (ts - M._files_cache.ts) < 10000 then
+  if M._files_cache.root == dir and (ts - M._files_cache.ts) < FILES_CACHE_TTL_MS then
     return M._files_cache.files
+  end
+  -- Non-blocking path for Insert-mode completion: return cached files immediately and refresh asynchronously
+  if opts and opts.non_blocking then
+    M.prefetch_project_files_async(dir, max_files)
+    if M._files_cache.root == dir then
+      return M._files_cache.files
+    end
+    return {}
   end
 
   local limit = max_files or 500
@@ -218,7 +280,7 @@ function M.get_completions(prefix, opts)
     end
 
     -- 3. Project files
-    for _, rel in ipairs(M.collect_project_files(root)) do
+    for _, rel in ipairs(M.collect_project_files(root, nil, { non_blocking = opts.non_blocking })) do
       local key = "@" .. rel
       if not seen[key] then
         local sc = fuzzy_score(rel, needle)
@@ -567,6 +629,11 @@ function M.open(opts)
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
 
+  -- Warm project file cache asynchronously on open so Insert-mode `@` completion is instant & non-blocking
+  M.prefetch_project_files_async(active and active.cwd or nil)
+
+  local last_winbar = nil
+  local winbar_timer = nil
   local function update_winbar()
     if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
       return
@@ -574,59 +641,89 @@ function M.open(opts)
     local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     local toks = log.estimate_tokens(text) + (opts.include_tray and context.tray_tokens() or 0)
     local draft_tag = restored_draft and "  |  [Draft restored]" or ""
-    vim.wo[win].winbar = string.format(
+    local bar = string.format(
       "%%#Comment# ~%s tokens  |  Target: %s%s  |  :Send :Queue :Clear :History :Close",
       log.format_tokens(toks),
       target_name,
       draft_tag
     )
+    if bar ~= last_winbar then
+      last_winbar = bar
+      vim.wo[win].winbar = bar
+    end
   end
   update_winbar()
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     buffer = buf,
     callback = function()
       restored_draft = false
+      if uv and uv.new_timer then
+        if not winbar_timer then
+          winbar_timer = uv.new_timer()
+        end
+        if winbar_timer then
+          winbar_timer:stop()
+          winbar_timer:start(100, 0, vim.schedule_wrap(update_winbar))
+          return
+        end
+      end
       update_winbar()
     end,
   })
 
-  -- Live @file/@token and /slash autocomplete popup in Insert mode (zero-dep native completion)
+  -- Live @file/@token and /slash autocomplete popup in Insert mode (debounced & non-blocking)
+  local comp_timer = nil
   if pc.autocomplete ~= false then
+    local function run_completion()
+      if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) or vim.fn.mode() ~= "i" then
+        return
+      end
+      local row, col = unpack(vim.api.nvim_win_get_cursor(win))
+      local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
+      local before = line:sub(1, col)
+
+      local prefix, start_idx = nil, nil
+      local s_at = before:find("@[%w_%.%-%/]*$")
+      if s_at then
+        prefix = before:sub(s_at)
+        start_idx = s_at
+      elseif before:match("^/[%w_%-]*$") then
+        prefix = before
+        start_idx = 1
+      end
+
+      if prefix and start_idx then
+        local comp_items = M.get_completions(prefix, {
+          adapter = adapter,
+          cwd = active and active.cwd or nil,
+          non_blocking = true,
+        })
+        if #comp_items > 0 then
+          local saved_copt = vim.o.completeopt
+          if not saved_copt:find("noselect", 1, true) then
+            pcall(function()
+              vim.bo[buf].completeopt = "menuone,noselect,noinsert"
+            end)
+          end
+          pcall(vim.fn.complete, start_idx, comp_items)
+        end
+      end
+    end
+
     vim.api.nvim_create_autocmd("TextChangedI", {
       buffer = buf,
       callback = function()
-        if not vim.api.nvim_win_is_valid(win) or vim.fn.mode() ~= "i" then
-          return
-        end
-        local row, col = unpack(vim.api.nvim_win_get_cursor(win))
-        local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
-        local before = line:sub(1, col)
-
-        local prefix, start_idx = nil, nil
-        local s_at = before:find("@[%w_%.%-%/]*$")
-        if s_at then
-          prefix = before:sub(s_at)
-          start_idx = s_at
-        elseif before:match("^/[%w_%-]*$") then
-          prefix = before
-          start_idx = 1
-        end
-
-        if prefix and start_idx then
-          local comp_items = M.get_completions(prefix, {
-            adapter = adapter,
-            cwd = active and active.cwd or nil,
-          })
-          if #comp_items > 0 then
-            local saved_copt = vim.o.completeopt
-            if not saved_copt:find("noselect", 1, true) then
-              pcall(function()
-                vim.bo[buf].completeopt = "menuone,noselect,noinsert"
-              end)
-            end
-            pcall(vim.fn.complete, start_idx, comp_items)
+        if uv and uv.new_timer then
+          if not comp_timer then
+            comp_timer = uv.new_timer()
+          end
+          if comp_timer then
+            comp_timer:stop()
+            comp_timer:start(60, 0, vim.schedule_wrap(run_completion))
+            return
           end
         end
+        run_completion()
       end,
     })
 
@@ -637,6 +734,27 @@ function M.open(opts)
       return vim.fn.pumvisible() == 1 and "<C-p>" or "<S-Tab>"
     end, { buffer = buf, expr = true, silent = true })
   end
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if winbar_timer then
+        pcall(function()
+          winbar_timer:stop()
+          winbar_timer:close()
+        end)
+        winbar_timer = nil
+      end
+      if comp_timer then
+        pcall(function()
+          comp_timer:stop()
+          comp_timer:close()
+        end)
+        comp_timer = nil
+      end
+    end,
+  })
 
   local function submit(is_broadcast, is_queue)
     local raw = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")

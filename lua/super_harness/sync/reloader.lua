@@ -2,9 +2,12 @@ local config = require("super_harness.config")
 local log = require("super_harness.utils.log")
 local git = require("super_harness.context.git")
 
+local uv = vim.uv or vim.loop
+
 local M = {}
 
 M._last_flush_time = nil
+M._last_check_ms = 0
 M._in_check = false
 M._notified_conflicts = {}
 M._conflict_tab = nil
@@ -91,38 +94,54 @@ function M.open_conflict_diff(bufnr)
 end
 
 --- Safely reload unmodified buffers while preserving cursor/view/folds, and guard unsaved conflicts
-function M.check_and_reload()
+---@param opts? { throttled?: boolean, force?: boolean }
+function M.check_and_reload(opts)
   if not config.options.sync.silent_autoread or M._in_check then
     return
   end
+  local now = (uv and uv.now and uv.now()) or (os.time() * 1000)
+  if opts and opts.throttled and not opts.force and (now - M._last_check_ms) < 350 then
+    return
+  end
+  M._last_check_ms = now
   M._in_check = true
 
   local ok_run, err_run = pcall(function()
-    -- Save views of visible code windows so reload preserves cursor & folds
+    -- Save views & changedtick of visible code windows so we only winrestview windows that actually reloaded
     local saved_views = {}
     for _, win in ipairs(vim.api.nvim_list_wins()) do
       local b = vim.api.nvim_win_get_buf(win)
       if log.is_code_buffer(b) then
         local ok, view = pcall(vim.api.nvim_win_call, win, vim.fn.winsaveview)
         if ok and view then
-          saved_views[win] = view
+          saved_views[win] = { view = view, buf = b, tick = vim.api.nvim_buf_get_changedtick(b) }
         end
       end
     end
 
     -- Check for unsaved conflicts before checktime (once per buffer+mtime to avoid recursive tab/buffer spam)
-    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_loaded(buf) and log.is_code_buffer(buf) and vim.bo[buf].modified then
-        local path = vim.api.nvim_buf_get_name(buf)
-        if path ~= "" and vim.fn.filereadable(path) == 1 then
-          local mtime = vim.fn.getftime(path)
-          if M._last_flush_time and mtime > M._last_flush_time and M._notified_conflicts[buf] ~= mtime then
-            M._notified_conflicts[buf] = mtime
-            local rel = git.rel_path(path)
-            local action = config.options.sync.conflict_action or "diff"
-            log.warn("Buffer Sync Shield: '" .. rel .. "' changed on disk while buffer has unsaved edits.")
-            if action == "diff" then
-              M.open_conflict_diff(buf)
+    if M._last_flush_time then
+      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(buf) and log.is_code_buffer(buf) and vim.bo[buf].modified then
+          local path = vim.api.nvim_buf_get_name(buf)
+          if path ~= "" then
+            local mtime = nil
+            if uv and uv.fs_stat then
+              local st = uv.fs_stat(path)
+              if st and st.type == "file" and st.mtime then
+                mtime = st.mtime.sec
+              end
+            elseif vim.fn.filereadable(path) == 1 then
+              mtime = vim.fn.getftime(path)
+            end
+            if mtime and mtime > M._last_flush_time and M._notified_conflicts[buf] ~= mtime then
+              M._notified_conflicts[buf] = mtime
+              local rel = git.rel_path(path)
+              local action = config.options.sync.conflict_action or "diff"
+              log.warn("Buffer Sync Shield: '" .. rel .. "' changed on disk while buffer has unsaved edits.")
+              if action == "diff" then
+                M.open_conflict_diff(buf)
+              end
             end
           end
         end
@@ -131,12 +150,14 @@ function M.check_and_reload()
 
     pcall(vim.cmd, "silent! checktime")
 
-    -- Restore cursor & fold views
-    for win, view in pairs(saved_views) do
-      if vim.api.nvim_win_is_valid(win) then
-        pcall(vim.api.nvim_win_call, win, function()
-          vim.fn.winrestview(view)
-        end)
+    -- Restore cursor & fold views ONLY for windows whose buffer actually reloaded
+    for win, entry in pairs(saved_views) do
+      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(entry.buf) then
+        if vim.api.nvim_buf_get_changedtick(entry.buf) ~= entry.tick then
+          pcall(vim.api.nvim_win_call, win, function()
+            vim.fn.winrestview(entry.view)
+          end)
+        end
       end
     end
   end)

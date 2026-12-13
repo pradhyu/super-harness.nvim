@@ -765,7 +765,7 @@ local function resolve_lsp_target(opts)
   return b, math.max(0, line - 1), math.max(0, col - 1)
 end
 
-local function normalize_lsp_location(loc)
+local function normalize_lsp_location(loc, file_cache)
   if type(loc) ~= "table" then
     return nil
   end
@@ -781,10 +781,32 @@ local function normalize_lsp_location(loc)
   local end_col = (range["end"] and range["end"].character or range.start.character or 0) + 1
 
   local preview = ""
-  if file ~= "" and vim.fn.filereadable(file) == 1 then
-    local ok, lines = pcall(vim.fn.readfile, file, "", lnum)
-    if ok and lines and lines[lnum] then
-      preview = vim.trim(lines[lnum])
+  if file ~= "" then
+    local loaded_buf = vim.fn.bufnr(file)
+    if loaded_buf > 0 and vim.api.nvim_buf_is_loaded(loaded_buf) then
+      local line = vim.api.nvim_buf_get_lines(loaded_buf, lnum - 1, lnum, false)[1]
+      if line then
+        preview = vim.trim(line)
+      end
+    elseif file_cache then
+      local lines = file_cache[file]
+      if lines == nil then
+        if vim.fn.filereadable(file) == 1 then
+          local ok, read_lines = pcall(vim.fn.readfile, file)
+          lines = (ok and type(read_lines) == "table") and read_lines or false
+        else
+          lines = false
+        end
+        file_cache[file] = lines
+      end
+      if lines and lines[lnum] then
+        preview = vim.trim(lines[lnum])
+      end
+    elseif vim.fn.filereadable(file) == 1 then
+      local ok, lines = pcall(vim.fn.readfile, file, "", lnum)
+      if ok and lines and lines[lnum] then
+        preview = vim.trim(lines[lnum])
+      end
     end
   end
 
@@ -801,12 +823,13 @@ end
 local function collect_locations_from_responses(responses)
   local locations = {}
   local seen = {}
+  local file_cache = {}
   for _, resp in pairs(responses or {}) do
     local res = resp and resp.result
     if type(res) == "table" then
       local list = (res.uri or res.targetUri) and { res } or res
       for _, item in ipairs(list) do
-        local norm = normalize_lsp_location(item)
+        local norm = normalize_lsp_location(item, file_cache)
         if norm then
           local k = string.format("%s:%d:%d", norm.file, norm.line, norm.col)
           if not seen[k] then

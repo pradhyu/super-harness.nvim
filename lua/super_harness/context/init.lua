@@ -582,6 +582,27 @@ function M.record_history(prompt, adapter_name)
       harness = adapter_name or "",
     }
   end
+  -- Prune history to configured history_max so history.json never grows unboundedly
+  local max_entries = (config.options.prompts and config.options.prompts.history_max) or 200
+  local count = 0
+  for _ in pairs(M.history) do
+    count = count + 1
+  end
+  if count > max_entries then
+    local items = {}
+    for k, rec in pairs(M.history) do
+      table.insert(items, { key = k, last_used = rec.last_used or 0, seq = rec.seq or 0 })
+    end
+    table.sort(items, function(a, b)
+      if a.last_used ~= b.last_used then
+        return a.last_used < b.last_used
+      end
+      return a.seq < b.seq
+    end)
+    for i = 1, count - max_entries do
+      M.history[items[i].key] = nil
+    end
+  end
   log.write_json(config.options.prompts.history_file, M.history)
 end
 

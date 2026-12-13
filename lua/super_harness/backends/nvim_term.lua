@@ -287,6 +287,7 @@ local function update_activity(sess, raw_lines)
     return
   end
 
+  local now_ms = (uv and uv.now and uv.now()) or (os.time() * 1000)
   sess.last_activity = os.time()
 
   if trimmed ~= "" and sess._active_turn then
@@ -296,13 +297,16 @@ local function update_activity(sess, raw_lines)
     end
   end
 
-  -- Run adapter status_detector on stripped output chunk (non-attention states only;
+  -- Run adapter status_detector on stripped output chunk (throttled during heavy streaming bursts;
   -- interactive attention prompts are detected cleanly from the debounced rendered screen)
   local detected = nil
   if trimmed ~= "" and type(sess.adapter.status_detector) == "function" then
-    detected = sess.adapter.status_detector(joined)
-    if detected == "awaiting_input" then
-      detected = nil
+    if not sess._last_detect_ms or (now_ms - sess._last_detect_ms) >= 60 or sess.state == "idle" or sess.state == "starting" then
+      sess._last_detect_ms = now_ms
+      detected = sess.adapter.status_detector(joined)
+      if detected == "awaiting_input" then
+        detected = nil
+      end
     end
   end
 
@@ -321,57 +325,60 @@ local function update_activity(sess, raw_lines)
     end
   end
 
-  -- Debounced rendered-screen inspection for full-screen TUIs (handles split chunks & cursor-move ANSI)
-  stop_timer(sess.screen_check_timer)
-  sess.screen_check_timer = nil
-  local screen_timer = uv and uv.new_timer and uv.new_timer()
-  if screen_timer then
-    sess.screen_check_timer = screen_timer
-    screen_timer:start(250, 0, vim.schedule_wrap(function()
-      stop_timer(screen_timer)
-      if sess.screen_check_timer == screen_timer then
-        sess.screen_check_timer = nil
-      end
-      M._check_rendered_screen(sess)
-    end))
-  end
-
-  -- Debounced transition back to idle
-  stop_timer(sess.idle_timer)
-  sess.idle_timer = nil
-  local threshold = config.options.session.idle_threshold_ms or 2500
-  local timer = uv and uv.new_timer and uv.new_timer()
-  if timer then
-    sess.idle_timer = timer
-    timer:start(threshold, 0, vim.schedule_wrap(function()
-      stop_timer(timer)
-      if sess.idle_timer == timer then
-        sess.idle_timer = nil
-      end
-      if sess.state == "exited" or sess.state == "idle" then
-        return
-      end
-      if sess.state == "awaiting_input" then
-        -- Only remain awaiting_input if the rendered bottom viewport still displays a prompt
-        local tail = M._get_rendered_tail(sess, 18)
-        local still_waiting = tail ~= ""
-          and type(sess.adapter.status_detector) == "function"
-          and sess.adapter.status_detector(tail) == "awaiting_input"
-        if not still_waiting then
-          sess.state = "idle"
-          emit("SuperHarnessIdle", { id = sess.id, adapter = sess.adapter.name })
+  -- Reuse a single libuv timer per session for debounced rendered-screen inspection (zero timer alloc churn)
+  if uv and uv.new_timer then
+    if not sess.screen_check_timer then
+      sess.screen_check_timer = uv.new_timer()
+      sess._screen_check_cb = vim.schedule_wrap(function()
+        if sess.state == "exited" then
+          return
         end
-        return
-      end
-      sess.state = "idle"
-      local ok_tr, transcript = pcall(require, "super_harness.ui.transcript")
-      if ok_tr and transcript.finish_turn then
-        transcript.finish_turn(sess)
-      end
-      emit("SuperHarnessIdle", { id = sess.id, adapter = sess.adapter.name })
-      local msg = string.format("%s %s finished its turn", sess.adapter.icon or "󰚩", sess.id)
-      M._notify_session(sess, "complete", "SuperHarness: Agent Done", msg, vim.log.levels.INFO)
-    end))
+        M._check_rendered_screen(sess)
+      end)
+    end
+    if sess.screen_check_timer then
+      pcall(function()
+        sess.screen_check_timer:stop()
+        sess.screen_check_timer:start(250, 0, sess._screen_check_cb)
+      end)
+    end
+
+    -- Reuse a single libuv timer per session for debounced transition back to idle
+    local threshold = config.options.session.idle_threshold_ms or 2500
+    if not sess.idle_timer then
+      sess.idle_timer = uv.new_timer()
+      sess._idle_cb = vim.schedule_wrap(function()
+        if sess.state == "exited" or sess.state == "idle" then
+          return
+        end
+        if sess.state == "awaiting_input" then
+          -- Only remain awaiting_input if the rendered bottom viewport still displays a prompt
+          local tail = M._get_rendered_tail(sess, 18)
+          local still_waiting = tail ~= ""
+            and type(sess.adapter.status_detector) == "function"
+            and sess.adapter.status_detector(tail) == "awaiting_input"
+          if not still_waiting then
+            sess.state = "idle"
+            emit("SuperHarnessIdle", { id = sess.id, adapter = sess.adapter.name })
+          end
+          return
+        end
+        sess.state = "idle"
+        local ok_tr, transcript = pcall(require, "super_harness.ui.transcript")
+        if ok_tr and transcript.finish_turn then
+          transcript.finish_turn(sess)
+        end
+        emit("SuperHarnessIdle", { id = sess.id, adapter = sess.adapter.name })
+        local msg = string.format("%s %s finished its turn", sess.adapter.icon or "󰚩", sess.id)
+        M._notify_session(sess, "complete", "SuperHarness: Agent Done", msg, vim.log.levels.INFO)
+      end)
+    end
+    if sess.idle_timer then
+      pcall(function()
+        sess.idle_timer:stop()
+        sess.idle_timer:start(threshold, 0, sess._idle_cb)
+      end)
+    end
   end
 end
 

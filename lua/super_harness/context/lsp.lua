@@ -27,10 +27,11 @@ function M.collect_diagnostics(bufnr, opts)
     return nil
   end
 
+  local root = git.project_root()
   local lines = { opts.workspace and "Workspace Diagnostics:" or "Diagnostics:" }
   for _, d in ipairs(diags) do
     local name = vim.api.nvim_buf_get_name(d.bufnr)
-    local rel = name ~= "" and git.rel_path(name) or ("[Buffer #" .. d.bufnr .. "]")
+    local rel = name ~= "" and git.rel_path(name, root) or ("[Buffer #" .. d.bufnr .. "]")
     local sev = SEVERITY_NAMES[d.severity] or "DIAG"
     local src = d.source and (" [" .. d.source .. "]") or ""
     local code = d.code and (" (" .. tostring(d.code) .. ")") or ""
@@ -55,10 +56,11 @@ function M.collect_quickfix()
   if not qf or #qf == 0 then
     return nil
   end
+  local root = git.project_root()
   local lines = { "Quickfix List:" }
   for _, item in ipairs(qf) do
     local fname = item.bufnr and item.bufnr > 0 and vim.api.nvim_buf_get_name(item.bufnr) or ""
-    local rel = fname ~= "" and git.rel_path(fname) or ""
+    local rel = fname ~= "" and git.rel_path(fname, root) or ""
     local loc = rel ~= "" and string.format("%s:%d:%d ", rel, item.lnum or 0, item.col or 0) or ""
     table.insert(lines, "- " .. loc .. vim.trim(item.text or ""))
   end
