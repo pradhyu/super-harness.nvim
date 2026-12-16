@@ -61,6 +61,7 @@ Call `require("super_harness").setup(opts)` in your Neovim config: >lua
   - `pick`                        Pick and launch any registered agent
   - `hud [sessions|tray|review]`  Open 3-tab Control Center HUD
   - `slash`                       Pick active agent's slash command
+  - `layout [pos]` / `move [pos]` Move or toggle harness pane (toggle|side|right|left|float|bottom|tab|cycle|pick)
   - `zoom`                        Toggle fullscreen zoom
   - `kill [id|all]`               Terminate session(s)
   - `status`                      Show status summary
@@ -76,6 +77,7 @@ Call `require("super_harness").setup(opts)` in your Neovim config: >lua
 
 Default `<leader>a` namespace mappings (configurable via `opts.keymaps`):
   `<leader>aa`  Toggle active agent        `<leader>aA`  Toggle float agent
+  `<leader>am`  Toggle float/side layout   `<leader>aM`  Move harness position
   `<leader>an`  New named session          `<leader>aS`  Switch session
   `<leader>ah`  3-tab Control Center HUD   `<leader>ap`  Prompt Composer
   `<leader>as`  Send selection / scope     `<leader>af`  Send current file

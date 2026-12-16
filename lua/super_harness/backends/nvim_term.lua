@@ -74,12 +74,16 @@ function M.open_session(sess, opts)
     pcall(vim.api.nvim_set_current_win, sess.winid)
   else
     local target_layout = opts.layout or (sess.layout ~= "background" and sess.layout) or config.options.ui.layout
+    local target_pos = opts.drawer_position or sess.drawer_position
     if not opts.temporary_layout then
       sess.layout = target_layout
+      if target_pos then
+        sess.drawer_position = target_pos
+      end
     end
     local prefix = opts.title_prefix or ""
     local title = string.format("%s%s %s (%s)", prefix, sess.adapter.icon or "󰚩", sess.adapter.label, sess.id)
-    sess.winid = window.open(sess.bufnr, target_layout, title)
+    sess.winid = window.open(sess.bufnr, target_layout, title, { drawer_position = target_pos })
   end
 
   if sess.winid and vim.api.nvim_win_is_valid(sess.winid) and sess.state ~= "exited" then
@@ -389,7 +393,23 @@ end
 function M.spawn(adapter, opts)
   local cwd = opts.cwd or vim.fn.getcwd()
   local id = state.next_id(adapter.name, opts.name)
-  local layout = opts.layout or config.options.ui.layout or "drawer"
+  local raw_layout = opts.layout or config.options.ui.layout or "drawer"
+  local layout = raw_layout
+  local drawer_position = opts.drawer_position or (config.options.ui.drawer or {}).position or "right"
+  if raw_layout == "left" or raw_layout == "right" then
+    layout = "drawer"
+    drawer_position = raw_layout
+  elseif raw_layout == "side" or raw_layout == "sidebar" or raw_layout == "vertical" then
+    layout = "drawer"
+  elseif raw_layout == "floating" then
+    layout = "float"
+  elseif raw_layout == "horizontal" then
+    layout = "bottom"
+  end
+
+  local cfg_layout = config.options.ui.layout or "drawer"
+  local docked_layout = (layout ~= "float" and layout ~= "background" and layout ~= "detached") and layout
+    or ((cfg_layout ~= "float" and cfg_layout ~= "background" and cfg_layout ~= "detached") and cfg_layout or "drawer")
 
   local bufnr = vim.api.nvim_create_buf(false, true)
   vim.bo[bufnr].bufhidden = "hide"
@@ -398,7 +418,7 @@ function M.spawn(adapter, opts)
   vim.b[bufnr].super_harness_id = id
 
   local title = string.format("%s %s (%s)", adapter.icon or "󰚩", adapter.label, id)
-  local winid = window.open(bufnr, layout, title)
+  local winid = window.open(bufnr, layout, title, { drawer_position = drawer_position })
 
   local cmd = adapters.build_cmd(adapter, opts)
   local env = vim.tbl_extend("force", adapter.env or {}, sync.env_for_session({
@@ -417,6 +437,8 @@ function M.spawn(adapter, opts)
     job_id = nil,
     cwd = cwd,
     layout = layout,
+    drawer_position = drawer_position,
+    docked_layout = docked_layout,
     state = "starting",
     started_at = os.time(),
     last_activity = os.time(),

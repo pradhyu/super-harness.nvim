@@ -156,12 +156,28 @@ function M.new_session()
   end)
 end
 
-function M.show(id, layout)
-  return backends.show(id, layout)
+function M.show(id, layout, opts)
+  return backends.show(id, layout, opts)
 end
 
 function M.hide(id)
   return backends.hide(id)
+end
+
+function M.set_layout(target, id)
+  return backends.set_layout(target, id)
+end
+
+function M.move(target, id)
+  return backends.set_layout(target, id)
+end
+
+function M.toggle_layout(id)
+  return backends.toggle_layout(id)
+end
+
+function M.pick_layout(id)
+  return picker.pick_layout(id)
 end
 
 function M.zoom(id)

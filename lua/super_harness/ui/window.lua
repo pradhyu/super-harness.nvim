@@ -82,19 +82,20 @@ function M.float_config(fullscreen)
   }
 end
 
---- Open a window for a harness buffer according to layout ("drawer"|"bottom"|"float"|"tab"|"background")
+--- Open a window for a harness buffer according to layout ("drawer"|"left"|"right"|"bottom"|"float"|"tab"|"background")
 ---@param bufnr integer
 ---@param layout string
 ---@param title? string
+---@param win_opts? { drawer_position?: string }
 ---@return integer|nil winid
-function M.open(bufnr, layout, title)
+function M.open(bufnr, layout, title, win_opts)
   layout = layout or config.options.ui.layout or "drawer"
   if layout == "background" or layout == "detached" then
     return nil
   end
 
   local winid
-  if layout == "float" then
+  if layout == "float" or layout == "floating" then
     local cfg = M.float_config(false)
     if title and title ~= "" then
       cfg.title = " " .. title .. " "
@@ -114,10 +115,15 @@ function M.open(bufnr, layout, title)
     winid = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(winid, bufnr)
   else
-    -- "drawer" (or "vertical")
+    -- "drawer" (or "vertical" | "side" | "sidebar" | "left" | "right")
     local dc = config.options.ui.drawer or {}
     local w = math.max(35, math.floor(vim.o.columns * (dc.width or 0.40)))
-    local side = dc.position == "left" and "topleft" or "botright"
+    local pos = (win_opts and win_opts.drawer_position)
+      or (layout == "left" and "left")
+      or (layout == "right" and "right")
+      or dc.position
+      or "right"
+    local side = pos == "left" and "topleft" or "botright"
     vim.cmd(side .. " " .. w .. "vsplit")
     winid = vim.api.nvim_get_current_win()
     vim.api.nvim_win_set_buf(winid, bufnr)
@@ -167,15 +173,33 @@ function M.hide(sess)
   if not sess then
     return false
   end
-  if sess.winid and vim.api.nvim_win_is_valid(sess.winid) then
+  local target_win = sess.winid
+  if
+    (not target_win or not vim.api.nvim_win_is_valid(target_win) or vim.api.nvim_win_get_buf(target_win) ~= sess.bufnr)
+    and sess.bufnr
+    and vim.api.nvim_buf_is_valid(sess.bufnr)
+  then
+    local cur_win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_get_buf(cur_win) == sess.bufnr then
+      target_win = cur_win
+    else
+      for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == sess.bufnr then
+          target_win = w
+          break
+        end
+      end
+    end
+  end
+  if target_win and vim.api.nvim_win_is_valid(target_win) then
     pcall(function()
-      vim.wo[sess.winid].winfixbuf = false
+      vim.wo[target_win].winfixbuf = false
     end)
-    local tab = vim.api.nvim_win_get_tabpage(sess.winid)
-    local cfg = vim.api.nvim_win_get_config(sess.winid)
+    local tab = vim.api.nvim_win_get_tabpage(target_win)
+    local cfg = vim.api.nvim_win_get_config(target_win)
     local is_float = cfg.relative and cfg.relative ~= ""
     if is_float or count_normal_wins(tab) > 1 then
-      pcall(vim.api.nvim_win_close, sess.winid, false)
+      pcall(vim.api.nvim_win_close, target_win, false)
     else
       -- Sole full-screen window: reuse an existing listed code buffer instead of creating empty [No Name] buffers
       local target_buf = nil
@@ -189,9 +213,9 @@ function M.hide(sess)
         end
       end
       if target_buf then
-        pcall(vim.api.nvim_win_set_buf, sess.winid, target_buf)
+        pcall(vim.api.nvim_win_set_buf, target_win, target_buf)
       else
-        pcall(vim.api.nvim_win_call, sess.winid, function()
+        pcall(vim.api.nvim_win_call, target_win, function()
           vim.cmd("enew")
         end)
       end
@@ -434,18 +458,32 @@ function M.attach_term_keymaps(sess)
   vim.keymap.set("t", "<C-k>", "<C-\\><C-n><C-w>k", opts)
   vim.keymap.set("t", "<C-l>", "<C-\\><C-n><C-w>l", opts)
 
-  vim.keymap.set("t", "<C-q>", function()
-    vim.cmd("stopinsert")
+  local function hide_harness()
+    local mode = vim.api.nvim_get_mode().mode
+    local m1 = mode:sub(1, 1)
+    if m1 == "t" or m1 == "i" then
+      pcall(vim.cmd, "stopinsert")
+    elseif m1 == "v" or m1 == "V" or m1 == "\22" or m1 == "s" or m1 == "S" or m1 == "\19" then
+      local esc = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
+      vim.api.nvim_feedkeys(esc, "nx", false)
+    end
     M.hide(sess)
-  end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Hide harness" }))
+  end
 
-  vim.keymap.set("n", "q", function()
-    M.hide(sess)
-  end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Hide harness" }))
+  vim.keymap.set("t", "<C-q>", hide_harness, vim.tbl_extend("force", opts, { desc = "SuperHarness: Hide harness" }))
+
+  vim.keymap.set({ "n", "v" }, "q", hide_harness, vim.tbl_extend("force", opts, { nowait = true, desc = "SuperHarness: Hide harness" }))
 
   vim.keymap.set({ "n", "t" }, "<M-z>", function()
     M.zoom(sess)
   end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Toggle zoom" }))
+
+  vim.keymap.set({ "n", "t" }, "<M-m>", function()
+    local ok_b, backends_mod = pcall(require, "super_harness.backends")
+    if ok_b and backends_mod.toggle_layout then
+      backends_mod.toggle_layout(sess.id)
+    end
+  end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Toggle layout (Float / Side)" }))
 
   -- Open Neovim Prompt Composer (full Vim keybindings, motions, :commands, quick clear) from harness terminal
   local function open_nvim_prompt()

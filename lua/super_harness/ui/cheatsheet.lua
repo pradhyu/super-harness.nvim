@@ -28,8 +28,10 @@ function M.open()
     {
       title = "Sessions & Windows",
       items = {
-        { key = km.toggle or "<leader>aa", desc = "Toggle Active Agent", run = function() sh.toggle() end },
+        { key = km.toggle or "<leader>aa", desc = "Toggle Active Agent (Side/Default)", run = function() sh.toggle(nil, { prefer_docked = true }) end },
         { key = km.toggle_float or "<leader>aA", desc = "Toggle Floating Agent", run = function() sh.toggle(nil, { layout = "float" }) end },
+        { key = (km.toggle_layout or "<leader>am") .. " / <M-m>", desc = "Toggle Layout (Float ↔ Side Drawer)", run = function() sh.toggle_layout() end },
+        { key = km.pick_layout or "<leader>aM", desc = "Move Harness Position (Right/Left/Float/Bottom/Tab)", run = function() sh.pick_layout() end },
         { key = km.new_session or "<leader>an", desc = "New Named Agent Session", run = function() sh.new_session() end },
         { key = km.select_session or "<leader>aS", desc = "Switch Session Picker", run = function() sh.pick_session() end },
         { key = "]a / [a", desc = "Quick-Cycle Next / Prev Session", run = function() sh.next_session() end },

@@ -38,6 +38,97 @@ backends.hide(s1.id)
 assert_true(not window.is_visible(s1), "hidden")
 backends.show(s1.id, "float")
 assert_true(window.is_visible(s1), "shown")
+
+-- Visual-mode `q` hides floating harness view and returns to Normal mode without killing session
+for _, vkey in ipairs({ "v", "V", "\22" }) do
+  vim.api.nvim_set_current_win(s1.winid)
+  vim.api.nvim_feedkeys(vkey .. "q", "mx", false)
+  assert_true(not window.is_visible(s1), "visual-mode q hid floating harness (" .. vim.inspect(vkey) .. ")")
+  assert_eq(vim.api.nvim_get_mode().mode, "n", "returned to normal mode after hiding float from visual mode")
+  assert_true(s1.state ~= "exited", "session kept alive in background after float visual-mode q")
+  backends.show(s1.id, "float")
+  assert_true(window.is_visible(s1), "re-shown float")
+end
+
+-- Visual-mode `q` hides side drawer harness view and returns to Normal mode without killing session
+backends.hide(s1.id)
+backends.show(s1.id, "drawer")
+assert_true(window.is_visible(s1), "shown in side drawer")
+for _, vkey in ipairs({ "v", "V", "\22" }) do
+  vim.api.nvim_set_current_win(s1.winid)
+  vim.api.nvim_feedkeys(vkey .. "q", "mx", false)
+  assert_true(not window.is_visible(s1), "visual-mode q hid side drawer harness (" .. vim.inspect(vkey) .. ")")
+  assert_eq(vim.api.nvim_get_mode().mode, "n", "returned to normal mode after hiding drawer from visual mode")
+  assert_true(s1.state ~= "exited", "session kept alive in background after drawer visual-mode q")
+  backends.show(s1.id, "drawer")
+  assert_true(window.is_visible(s1), "re-shown drawer")
+end
+
+-- Visual-mode `q` closes/hides Prompt Changes Sidebar
+local changes_sidebar = require("super_harness.ui.changes_sidebar")
+changes_sidebar.open({ focus = true })
+assert_true(changes_sidebar.is_open(), "changes sidebar opened")
+vim.api.nvim_feedkeys("vq", "mx", false)
+assert_true(not changes_sidebar.is_open(), "visual-mode q hid changes sidebar")
+assert_eq(vim.api.nvim_get_mode().mode, "n", "returned to normal mode after hiding changes sidebar")
+
+backends.hide(s1.id)
+backends.show(s1.id, "float")
+
+-- Layout movement & float <-> sidebar switching (prevents getting trapped in float after <leader>aA)
+-- 1. Toggle from float back to sidebar via prefer_docked (<leader>aa behavior)
+sh.toggle(nil, { prefer_docked = true })
+assert_true(window.is_visible(s1), "prefer_docked switched visible float back to sidebar instead of trapping")
+assert_eq(s1.layout, "drawer", "layout moved back to drawer (side)")
+assert_eq(vim.api.nvim_win_get_config(s1.winid).relative, "", "window is now a docked split, not a float")
+
+-- 2. Toggle float (<leader>aA), hide it, then toggle sidebar (<leader>aa) -> opens in sidebar!
+sh.toggle(nil, { layout = "float" })
+assert_eq(s1.layout, "float", "switched to float via toggle_float")
+assert_eq(vim.api.nvim_win_get_config(s1.winid).relative, "editor", "window is now floating")
+sh.toggle(nil, { layout = "float" })
+assert_true(not window.is_visible(s1), "toggle_float hid floating window")
+sh.toggle(nil, { prefer_docked = true })
+assert_true(window.is_visible(s1), "prefer_docked re-opened hidden session")
+assert_eq(s1.layout, "drawer", "re-opened in sidebar instead of staying stuck in float")
+
+-- 3. Explicit toggle_layout (<leader>am / <M-m>) & set_layout / :SuperHarness layout
+sh.toggle_layout()
+assert_eq(s1.layout, "float", "toggle_layout flipped drawer -> float")
+sh.toggle_layout()
+assert_eq(s1.layout, "drawer", "toggle_layout flipped float -> drawer")
+
+sh.set_layout("left")
+assert_eq(s1.layout, "drawer", "set_layout('left') uses drawer")
+assert_eq(s1.drawer_position, "left", "drawer_position set to left")
+sh.set_layout("right")
+assert_eq(s1.drawer_position, "right", "drawer_position set to right")
+sh.set_layout("bottom")
+assert_eq(s1.layout, "bottom", "set_layout('bottom') moved to bottom split")
+sh.toggle_layout()
+assert_eq(s1.layout, "float", "toggle_layout flipped bottom -> float")
+sh.toggle_layout()
+assert_eq(s1.layout, "bottom", "toggle_layout restored last docked layout (bottom)")
+
+vim.cmd("SuperHarness layout side")
+assert_eq(s1.layout, "drawer", ":SuperHarness layout side moved to sidebar")
+vim.cmd("SuperHarness move float")
+assert_eq(s1.layout, "float", ":SuperHarness move float moved to float")
+vim.cmd("SuperHarness layout toggle")
+assert_eq(s1.layout, "drawer", ":SuperHarness layout toggle moved back to sidebar")
+
+-- <M-m> layout toggle keymap bound inside harness terminal buffer
+local has_alt_m = false
+for _, m in ipairs(vim.api.nvim_buf_get_keymap(s1.bufnr, "t")) do
+  if m.lhs and m.lhs:lower() == "<m-m>" then
+    has_alt_m = true
+    break
+  end
+end
+assert_true(has_alt_m, "<M-m> layout toggle keymap bound in harness terminal buffer")
+
+backends.hide(s1.id)
+backends.show(s1.id, "float")
 backends.zoom(s1.id)
 assert_true(s1.zoomed, "zoomed")
 backends.zoom(s1.id)

@@ -190,8 +190,20 @@ function M.show_git_diff(file_entry)
     vim.wo[M._diff_win].number = true
   end
 
+  local function exit_visual_and(fn)
+    return function()
+      local mode = vim.api.nvim_get_mode().mode
+      local m1 = mode:sub(1, 1)
+      if m1 == "v" or m1 == "V" or m1 == "\22" or m1 == "s" or m1 == "S" or m1 == "\19" then
+        local esc = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
+        vim.api.nvim_feedkeys(esc, "nx", false)
+      end
+      fn()
+    end
+  end
+
   local map_opts = { buffer = M._diff_buf, silent = true }
-  vim.keymap.set("n", "q", M.close_diff, map_opts)
+  vim.keymap.set({ "n", "v" }, "q", exit_visual_and(M.close_diff), vim.tbl_extend("force", map_opts, { nowait = true }))
   vim.keymap.set("n", "<Esc>", M.close_diff, map_opts)
   vim.keymap.set("n", "e", function()
     M.close_diff()
@@ -390,7 +402,15 @@ function M.open(opts)
   end
 
   local map_opts = { buffer = buf, silent = true }
-  vim.keymap.set("n", "q", M.close, map_opts)
+  vim.keymap.set({ "n", "v" }, "q", function()
+    local mode = vim.api.nvim_get_mode().mode
+    local m1 = mode:sub(1, 1)
+    if m1 == "v" or m1 == "V" or m1 == "\22" or m1 == "s" or m1 == "S" or m1 == "\19" then
+      local esc = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
+      vim.api.nvim_feedkeys(esc, "nx", false)
+    end
+    M.close()
+  end, vim.tbl_extend("force", map_opts, { nowait = true }))
   vim.keymap.set("n", "R", function()
     review.refresh_prompt_changes()
     M.render()

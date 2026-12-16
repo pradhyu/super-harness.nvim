@@ -316,4 +316,30 @@ function M.pick_checkpoint()
   return true
 end
 
+function M.pick_layout(id)
+  local sess = id and state.get(id) or state.get_active()
+  local cur_layout = (sess and sess.layout) or config.options.ui.layout or "drawer"
+  local cur_pos = (sess and sess.drawer_position) or (config.options.ui.drawer or {}).position or "right"
+
+  local choices = {
+    { target = "right", label = "Side Drawer (Right)", active = cur_layout == "drawer" and cur_pos == "right" },
+    { target = "left", label = "Side Drawer (Left)", active = cur_layout == "drawer" and cur_pos == "left" },
+    { target = "float", label = "Floating Window", active = cur_layout == "float" },
+    { target = "bottom", label = "Bottom Split", active = cur_layout == "bottom" },
+    { target = "tab", label = "Dedicated Tab", active = cur_layout == "tab" },
+  }
+
+  M.select({
+    title = "Move SuperHarness Position / Layout",
+    items = choices,
+    format_item = function(item)
+      local badge = item.active and "● " or "  "
+      return string.format("%s%-22s  [%s]", badge, item.label, item.target)
+    end,
+    on_select = function(item)
+      backends.set_layout(item.target, id)
+    end,
+  })
+end
+
 return M

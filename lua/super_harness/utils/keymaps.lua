@@ -37,12 +37,12 @@ function M.setup(sh)
     end
   end
 
-  bind({ "n", "t" }, km.toggle, function() sh.toggle() end, "Toggle Active Agent")
+  bind({ "n", "t" }, km.toggle, function() sh.toggle(nil, { prefer_docked = true }) end, "Toggle Active Agent (Side/Default)")
   bind("v", km.toggle, visual_wrapper(function(r)
     if config.options.context.auto_send_selection_on_focus ~= false then
       sh.send_context("selection", r)
     else
-      sh.toggle()
+      sh.toggle(nil, { prefer_docked = true })
     end
   end), "Focus Agent with Selection")
   bind({ "n", "t" }, km.toggle_float, function() sh.toggle(nil, { layout = "float" }) end, "Toggle Floating Agent")
@@ -52,6 +52,11 @@ function M.setup(sh)
       sh.send_context("selection", vim.tbl_extend("force", r, { focus = false }))
     end
   end), "Focus Floating Agent with Selection")
+  bind({ "n", "t" }, km.toggle_layout, function() sh.toggle_layout() end, "Toggle Layout (Float / Side)")
+  bind({ "n", "t" }, km.pick_layout, function()
+    pcall(vim.cmd, "stopinsert")
+    sh.pick_layout()
+  end, "Move Harness Position / Layout")
   bind("n", km.new_session, function() sh.new_session() end, "New Named Agent Session")
   bind("n", km.select_session, function() sh.pick_session() end, "Select / Switch Session")
   bind("n", km.hud, function() sh.hud() end, "Control Center HUD")

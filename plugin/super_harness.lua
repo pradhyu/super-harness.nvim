@@ -59,6 +59,8 @@ local SUBCOMMANDS = {
   "transcript",
   "approval",
   "slash",
+  "layout",
+  "move",
   "zoom",
   "kill",
   "install-cli",
@@ -234,6 +236,13 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.approval()
   elseif sub == "slash" then
     sh.pick_slash()
+  elseif sub == "layout" or sub == "move" then
+    local target = fargs[2] and fargs[2]:lower() or "toggle"
+    if target == "pick" or target == "select" then
+      sh.pick_layout()
+    else
+      sh.set_layout(target, fargs[3])
+    end
   elseif sub == "zoom" then
     sh.zoom()
   elseif sub == "kill" then
@@ -281,7 +290,9 @@ end, {
       if #parts == 2 or (#parts == 3 and not cmd_line:match("%s$")) then
         return vim.tbl_keys(adapters.all())
       end
-      return { "drawer", "bottom", "float", "tab", "background", "detached" }
+      return { "drawer", "right", "left", "bottom", "float", "tab", "background", "detached" }
+    elseif sub == "layout" or sub == "move" then
+      return { "toggle", "side", "drawer", "right", "left", "float", "bottom", "tab", "cycle", "pick" }
     elseif sub == "send-context" then
       return { "selection", "file", "scope", "diagnostics", "workspace_diagnostics", "diff", "staged", "buffers", "quickfix", "term", "log", "test", "img", "changes", "tray" }
     elseif sub == "changes" then
