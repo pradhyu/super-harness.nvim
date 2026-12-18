@@ -766,7 +766,6 @@ function M.log_toggle(enabled)
   log.configure_file_log(config.options.logging)
   local path = log.get_log_path()
   if next_val then
-    log.write_log("INFO", "Markdown debug logging enabled", "log")
     log.info("Debug log enabled → " .. path)
   else
     log.info("Debug log disabled.")

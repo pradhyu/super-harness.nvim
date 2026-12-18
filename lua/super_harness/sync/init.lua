@@ -129,6 +129,10 @@ function M.capture_ref_file(bufnr, opts)
   if not path or path == "" then
     return nil
   end
+  local log_path = log.get_log_path and select(1, log.get_log_path()) or nil
+  if log_path and vim.fn.fnamemodify(path, ":p") == vim.fn.fnamemodify(log_path, ":p") then
+    return nil
+  end
   local existing = state.get_ref_file({ include_disabled = true })
   local rel_path = git.rel_path(path, opts.root)
   local filename = vim.fn.fnamemodify(path, ":t")

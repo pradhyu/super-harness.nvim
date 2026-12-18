@@ -148,13 +148,25 @@ function M.update_chrome(sess, opts)
     pcall(function()
       vim.wo[winid].winbar = ""
     end)
-    log.trace("chrome", string.format("Updated float win=%d title=%q footer=%q", winid, update_cfg.title, update_cfg.footer or ""))
+    local sig = string.format("float|%d|%s|%s", winid, update_cfg.title, update_cfg.footer or "")
+    if sess._last_chrome_sig ~= sig then
+      sess._last_chrome_sig = sig
+      log.trace("chrome", string.format("Updated float win=%d title=%q footer=%q", winid, update_cfg.title, update_cfg.footer or ""))
+    end
   else
     local wb = M.build_winbar(sess)
+    local prev_wb = nil
     pcall(function()
-      vim.wo[winid].winbar = wb
+      prev_wb = vim.wo[winid].winbar
+      if prev_wb ~= wb then
+        vim.wo[winid].winbar = wb
+      end
     end)
-    log.trace("chrome", string.format("Updated win=%d (layout=%s) winbar=%q", winid, tostring(sess.layout), wb))
+    local sig = string.format("dock|%d|%s|%s", winid, tostring(sess.layout), wb)
+    if sess._last_chrome_sig ~= sig or prev_wb ~= wb then
+      sess._last_chrome_sig = sig
+      log.trace("chrome", string.format("Updated win=%d (layout=%s) winbar=%q", winid, tostring(sess.layout), wb))
+    end
   end
   return true
 end
