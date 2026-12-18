@@ -9,6 +9,7 @@ M._active = nil
 M._results = {}
 M._seq = 0
 M._hl_ready = false
+M._inline_ns = vim.api.nvim_create_namespace("super_harness_edit_diff_inline")
 M._augroup = vim.api.nvim_create_augroup("SuperHarnessEditDiff", { clear = true })
 
 local function setup_highlights()
@@ -19,6 +20,9 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "SuperHarnessDiffTitle", { link = "DiagnosticWarn", default = true })
   vim.api.nvim_set_hl(0, "SuperHarnessDiffAccept", { link = "DiagnosticOk", default = true })
   vim.api.nvim_set_hl(0, "SuperHarnessDiffDeny", { link = "DiagnosticError", default = true })
+  vim.api.nvim_set_hl(0, "SuperHarnessDiffInlineAdd", { link = "DiffAdd", default = true })
+  vim.api.nvim_set_hl(0, "SuperHarnessDiffInlineDel", { link = "DiffDelete", default = true })
+  vim.api.nvim_set_hl(0, "SuperHarnessDiffInlineHeader", { link = "DiagnosticInfo", default = true })
 end
 
 local function escape_sl(s)
@@ -510,6 +514,12 @@ function M.is_open()
   if not act or act.resolved then
     return false
   end
+  if act.layout == "inline" then
+    return act.inline_win ~= nil
+      and vim.api.nvim_win_is_valid(act.inline_win)
+      and act.inline_buf ~= nil
+      and vim.api.nvim_buf_is_valid(act.inline_buf)
+  end
   local left_ok = act.left_win and vim.api.nvim_win_is_valid(act.left_win)
   local right_ok = act.right_win and vim.api.nvim_win_is_valid(act.right_win)
   return left_ok or right_ok
@@ -519,8 +529,30 @@ function M.get_active()
   return M.is_open() and M._active or nil
 end
 
---- Close the active side-by-side edit diff view cleanly without disturbing the user's original layout
----@param opts? { dismiss?: boolean, silent?: boolean }
+local function restore_inline_ui(act)
+  if act.inline_buf and vim.api.nvim_buf_is_valid(act.inline_buf) then
+    pcall(vim.api.nvim_buf_clear_namespace, act.inline_buf, M._inline_ns, 0, -1)
+    for _, key in ipairs(act.inline_keys or {}) do
+      pcall(vim.keymap.del, "n", key, { buffer = act.inline_buf })
+    end
+    for _, saved in ipairs(act.saved_keymaps or {}) do
+      pcall(vim.fn.mapset, "n", false, saved)
+    end
+    pcall(vim.api.nvim_buf_del_user_command, act.inline_buf, "DiffAccept")
+    pcall(vim.api.nvim_buf_del_user_command, act.inline_buf, "DiffDeny")
+    if act.inline_scratch then
+      pcall(vim.api.nvim_buf_delete, act.inline_buf, { force = true })
+    end
+  end
+  if act.inline_win and vim.api.nvim_win_is_valid(act.inline_win) and act.prev_winbar ~= nil then
+    pcall(function()
+      vim.wo[act.inline_win].winbar = act.prev_winbar
+    end)
+  end
+end
+
+--- Close the active edit diff view cleanly without disturbing the user's original layout
+---@param opts? { dismiss?: boolean, silent?: boolean, preserve_resolution?: boolean }
 ---@return boolean
 function M.close(opts)
   opts = opts or {}
@@ -531,7 +563,7 @@ function M.close(opts)
   M._active = nil
 
   -- If dismissed before an explicit accept/deny, resolve MCP waiters cleanly so they never hang
-  if not act.resolved then
+  if not act.resolved and not opts.preserve_resolution then
     act.resolved = true
     act.decision = "cancel"
     if act.mode == "mcp" then
@@ -554,21 +586,25 @@ function M.close(opts)
     end
   end
 
-  -- Close diff tabpage or split windows
-  if act.tabpage and vim.api.nvim_tabpage_is_valid(act.tabpage) and #vim.api.nvim_list_tabpages() > 1 then
-    local tabnr = vim.api.nvim_tabpage_get_number(act.tabpage)
-    pcall(vim.cmd, tabnr .. "tabclose")
+  if act.layout == "inline" then
+    restore_inline_ui(act)
   else
-    for _, w in ipairs({ act.right_win, act.left_win }) do
-      if w and vim.api.nvim_win_is_valid(w) then
-        pcall(vim.api.nvim_win_close, w, true)
+    -- Close diff tabpage or split windows
+    if act.tabpage and vim.api.nvim_tabpage_is_valid(act.tabpage) and #vim.api.nvim_list_tabpages() > 1 then
+      local tabnr = vim.api.nvim_tabpage_get_number(act.tabpage)
+      pcall(vim.cmd, tabnr .. "tabclose")
+    else
+      for _, w in ipairs({ act.right_win, act.left_win }) do
+        if w and vim.api.nvim_win_is_valid(w) then
+          pcall(vim.api.nvim_win_close, w, true)
+        end
       end
     end
-  end
 
-  for _, b in ipairs({ act.left_buf, act.right_buf }) do
-    if b and vim.api.nvim_buf_is_valid(b) then
-      pcall(vim.api.nvim_buf_delete, b, { force = true })
+    for _, b in ipairs({ act.left_buf, act.right_buf }) do
+      if b and vim.api.nvim_buf_is_valid(b) then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
     end
   end
 
@@ -637,6 +673,8 @@ function M.resolve(decision)
   local final_contents = nil
   if act.right_buf and vim.api.nvim_buf_is_valid(act.right_buf) then
     final_contents = table.concat(vim.api.nvim_buf_get_lines(act.right_buf, 0, -1, false), "\n")
+  elseif act.proposed_lines then
+    final_contents = table.concat(act.proposed_lines, "\n")
   end
 
   act.resolved = true
@@ -713,7 +751,250 @@ function M.poll_result(diff_id)
   return { resolved = true, accepted = false, decision = "cancel", diff_id = diff_id }
 end
 
---- Open a native Neovim side-by-side edit diff with quick accept/deny shortcuts
+--- Switch the currently open edit diff between "inline" (in-buffer virtual preview) and "tab" (side-by-side)
+---@param target_layout? "inline"|"tab"|"split"
+---@return table|nil
+function M.switch_layout(target_layout)
+  local act = M._active
+  if not act or act.resolved then
+    return nil
+  end
+  local next_layout = target_layout or (act.layout == "inline" and "tab" or "inline")
+  local proposed = act.proposed_lines
+  if act.right_buf and vim.api.nvim_buf_is_valid(act.right_buf) then
+    proposed = vim.api.nvim_buf_get_lines(act.right_buf, 0, -1, false)
+  end
+  local reopen_opts = {
+    id = act.id,
+    mode = act.mode,
+    file_path = act.file_path,
+    rel_path = act.rel_path,
+    filename = act.filename,
+    is_new_file = act.is_new_file,
+    orig_lines = act.orig_lines,
+    proposed_lines = proposed,
+    editable = act.editable,
+    sess = act.sess,
+    prompt = act.prompt,
+    accept_idx = act.accept_idx,
+    always_idx = act.always_idx,
+    deny_idx = act.deny_idx,
+    on_submit = act.on_submit,
+    on_resolve = act.on_resolve,
+    layout = next_layout,
+  }
+  M.close({ silent = true, preserve_resolution = true })
+  return M.open(reopen_opts)
+end
+
+local function open_inline_preview(opts, ctx)
+  local orig_lines = ctx.orig_lines
+  local proposed_lines = ctx.proposed_lines
+  local file_path = ctx.file_path
+  local rel_path = ctx.rel_path
+  local filename = ctx.filename
+
+  local sync = require("super_harness.sync")
+  local target_win = sync.get_code_win() or ctx.prev_win
+  local inline_buf = nil
+  local inline_scratch = false
+
+  if file_path ~= "" and not opts.is_new_file then
+    if target_win and vim.api.nvim_win_is_valid(target_win) then
+      pcall(vim.api.nvim_set_current_win, target_win)
+    end
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_name(b) == file_path then
+        inline_buf = b
+        break
+      end
+    end
+    if inline_buf then
+      pcall(vim.api.nvim_win_set_buf, vim.api.nvim_get_current_win(), inline_buf)
+    elseif vim.fn.filereadable(file_path) == 1 then
+      pcall(vim.cmd, "edit " .. vim.fn.fnameescape(file_path))
+      inline_buf = vim.api.nvim_get_current_buf()
+    end
+  end
+
+  if not inline_buf or not vim.api.nvim_buf_is_valid(inline_buf) then
+    inline_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[inline_buf].buftype = "nofile"
+    vim.bo[inline_buf].bufhidden = "wipe"
+    vim.bo[inline_buf].swapfile = false
+    vim.b[inline_buf].super_harness_buf = true
+    vim.api.nvim_buf_set_lines(inline_buf, 0, -1, false, #orig_lines > 0 and orig_lines or { "" })
+    if ctx.ft and ctx.ft ~= "" then
+      vim.bo[inline_buf].filetype = ctx.ft
+    end
+    if target_win and vim.api.nvim_win_is_valid(target_win) then
+      pcall(vim.api.nvim_set_current_win, target_win)
+    end
+    pcall(vim.api.nvim_win_set_buf, vim.api.nvim_get_current_win(), inline_buf)
+    inline_scratch = true
+  end
+
+  local inline_win = vim.api.nvim_get_current_win()
+  local prev_winbar = vim.wo[inline_win].winbar
+  local buf_lines = vim.api.nvim_buf_get_lines(inline_buf, 0, -1, false)
+  local orig_str = table.concat(buf_lines, "\n") .. "\n"
+  local prop_str = table.concat(proposed_lines, "\n") .. "\n"
+
+  local ok_d, raw_hunks = pcall(vim.diff, orig_str, prop_str, { result_type = "indices" })
+  local diff_hunks = (ok_d and type(raw_hunks) == "table") and raw_hunks or {}
+
+  vim.api.nvim_buf_clear_namespace(inline_buf, M._inline_ns, 0, -1)
+  local added_total, deleted_total = 0, 0
+  local hunk_rows = {}
+  local max_line = math.max(1, #buf_lines)
+
+  for _, h in ipairs(diff_hunks) do
+    local sa, ca, sb, cb = h[1], h[2], h[3], h[4]
+    deleted_total = deleted_total + ca
+    added_total = added_total + cb
+    local anchor_1 = math.max(1, math.min(sa > 0 and sa or 1, max_line))
+    table.insert(hunk_rows, anchor_1)
+
+    for k = 0, ca - 1 do
+      local r0 = math.max(0, math.min(sa + k - 1, max_line - 1))
+      pcall(vim.api.nvim_buf_set_extmark, inline_buf, M._inline_ns, r0, 0, {
+        line_hl_group = "SuperHarnessDiffInlineDel",
+        sign_text = "-",
+        sign_hl_group = "SuperHarnessDiffDeny",
+      })
+    end
+
+    if cb > 0 then
+      local vlines = {}
+      for k = 0, cb - 1 do
+        local text = proposed_lines[sb + k] or ""
+        table.insert(vlines, { { "+ " .. text, "SuperHarnessDiffInlineAdd" } })
+      end
+      local after_row0
+      local virt_above = false
+      if sa == 0 then
+        after_row0 = 0
+        virt_above = true
+      elseif ca > 0 then
+        after_row0 = math.max(0, math.min(sa + ca - 2, max_line - 1))
+      else
+        after_row0 = math.max(0, math.min(sa - 1, max_line - 1))
+      end
+      pcall(vim.api.nvim_buf_set_extmark, inline_buf, M._inline_ns, after_row0, 0, {
+        virt_lines = vlines,
+        virt_lines_above = virt_above,
+      })
+    end
+  end
+
+  if #hunk_rows > 0 then
+    pcall(vim.api.nvim_win_set_cursor, inline_win, { hunk_rows[1], 0 })
+    pcall(vim.cmd, "normal! zz")
+  end
+
+  local km = config.options.keymaps or {}
+  local acc_key = km.accept_diff or "<leader>aY"
+  local den_key = km.deny_diff or "<leader>aN"
+  local always_seg = opts.always_idx and " │ A Always" or ""
+  pcall(function()
+    vim.wo[inline_win].winbar = string.format(
+      "%%#SuperHarnessDiffTitle# PROPOSED [%s] (+%d -%d)  │  %%#SuperHarnessDiffAccept# a/%s Accept%s  │  %%#SuperHarnessDiffDeny# d/%s Deny  │  %%#Comment# ]c/[c Hunk │ S Split │ q Close",
+      escape_sl(filename),
+      added_total,
+      deleted_total,
+      escape_sl(acc_key),
+      escape_sl(always_seg),
+      escape_sl(den_key)
+    )
+  end)
+
+  local inline_keys = { "a", "y", "A", "d", "n", "r", "S", "]c", "[c", "q", "<Esc>" }
+  local saved_keymaps = {}
+  for _, key in ipairs(inline_keys) do
+    local existing = vim.fn.maparg(key, "n", false, true)
+    if type(existing) == "table" and existing.buffer == 1 and existing.lhs then
+      table.insert(saved_keymaps, existing)
+    end
+  end
+
+  local act = {
+    id = ctx.diff_id,
+    mode = opts.mode or "tui_approval",
+    layout = "inline",
+    file_path = file_path,
+    rel_path = rel_path,
+    filename = filename,
+    is_new_file = opts.is_new_file == true,
+    orig_lines = orig_lines,
+    proposed_lines = proposed_lines,
+    hunk_rows = hunk_rows,
+    sess = opts.sess,
+    prompt = opts.prompt,
+    accept_idx = opts.accept_idx,
+    always_idx = opts.always_idx,
+    deny_idx = opts.deny_idx,
+    on_submit = opts.on_submit,
+    on_resolve = opts.on_resolve,
+    prev_tab = ctx.prev_tab,
+    prev_win = ctx.prev_win,
+    prev_winbar = prev_winbar,
+    inline_win = inline_win,
+    inline_buf = inline_buf,
+    inline_scratch = inline_scratch,
+    inline_keys = inline_keys,
+    saved_keymaps = saved_keymaps,
+    editable = opts.editable == true,
+    resolved = false,
+    decision = nil,
+  }
+  M._active = act
+
+  local bopts = { buffer = inline_buf, silent = true, nowait = true }
+  vim.api.nvim_buf_create_user_command(inline_buf, "DiffAccept", function() M.accept() end, { desc = "Accept proposed edit" })
+  vim.api.nvim_buf_create_user_command(inline_buf, "DiffDeny", function() M.deny() end, { desc = "Deny proposed edit" })
+  vim.keymap.set("n", "a", function() M.accept() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Accept proposed edit" }))
+  vim.keymap.set("n", "y", function() M.accept() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Accept proposed edit" }))
+  vim.keymap.set("n", "A", function() M.accept_always() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Always allow edits" }))
+  vim.keymap.set("n", "d", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Deny proposed edit" }))
+  vim.keymap.set("n", "n", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Deny proposed edit" }))
+  vim.keymap.set("n", "r", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Reject proposed edit" }))
+  vim.keymap.set("n", "S", function() M.switch_layout("tab") end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Switch to side-by-side tab diff" }))
+  vim.keymap.set("n", "q", function() M.close({ dismiss = true }) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Close inline edit diff" }))
+  vim.keymap.set("n", "<Esc>", function() M.close({ dismiss = true }) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Close inline edit diff" }))
+
+  local function jump_hunk(dir)
+    if #hunk_rows == 0 or not vim.api.nvim_win_is_valid(inline_win) then
+      return
+    end
+    local cur = vim.api.nvim_win_get_cursor(inline_win)[1]
+    if dir > 0 then
+      for _, r in ipairs(hunk_rows) do
+        if r > cur then
+          pcall(vim.api.nvim_win_set_cursor, inline_win, { r, 0 })
+          pcall(vim.cmd, "normal! zz")
+          return
+        end
+      end
+      pcall(vim.api.nvim_win_set_cursor, inline_win, { hunk_rows[1], 0 })
+    else
+      for i = #hunk_rows, 1, -1 do
+        if hunk_rows[i] < cur then
+          pcall(vim.api.nvim_win_set_cursor, inline_win, { hunk_rows[i], 0 })
+          pcall(vim.cmd, "normal! zz")
+          return
+        end
+      end
+      pcall(vim.api.nvim_win_set_cursor, inline_win, { hunk_rows[#hunk_rows], 0 })
+    end
+    pcall(vim.cmd, "normal! zz")
+  end
+  vim.keymap.set("n", "]c", function() jump_hunk(1) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Next proposed hunk" }))
+  vim.keymap.set("n", "[c", function() jump_hunk(-1) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Previous proposed hunk" }))
+
+  return act
+end
+
+--- Open a native Neovim edit diff (side-by-side tab/split or in-buffer inline virtual preview)
 ---@param opts table
 ---@return table|nil active_diff
 function M.open(opts)
@@ -746,6 +1027,20 @@ function M.open(opts)
   end
 
   local layout = opts.layout or ((config.options.review and config.options.review.edit_diff) or {}).layout or "tab"
+  if layout == "inline" then
+    return open_inline_preview(opts, {
+      prev_tab = prev_tab,
+      prev_win = prev_win,
+      file_path = file_path,
+      rel_path = rel_path,
+      filename = filename,
+      orig_lines = orig_lines,
+      proposed_lines = proposed_lines,
+      diff_id = diff_id,
+      ft = ft,
+    })
+  end
+
   local tabpage = nil
   if layout == "tab" then
     vim.cmd("tabnew")
@@ -824,10 +1119,13 @@ function M.open(opts)
   local act = {
     id = diff_id,
     mode = opts.mode or "tui_approval",
+    layout = layout,
     file_path = file_path,
     rel_path = rel_path,
     filename = filename,
     is_new_file = opts.is_new_file == true,
+    orig_lines = orig_lines,
+    proposed_lines = proposed_lines,
     sess = opts.sess,
     prompt = opts.prompt,
     accept_idx = opts.accept_idx,
@@ -861,6 +1159,7 @@ function M.open(opts)
       vim.keymap.set("n", "d", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Deny proposed edit" }))
       vim.keymap.set("n", "n", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Deny proposed edit" }))
       vim.keymap.set("n", "r", function() M.deny() end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Reject proposed edit" }))
+      vim.keymap.set("n", "I", function() M.switch_layout("inline") end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Switch to inline virtual diff" }))
       vim.keymap.set("n", "q", function() M.close({ dismiss = true }) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Close edit diff" }))
       vim.keymap.set("n", "<Esc>", function() M.close({ dismiss = true }) end, vim.tbl_extend("force", bopts, { desc = "SuperHarness: Close edit diff" }))
     end
@@ -950,6 +1249,8 @@ function M.open_mcp(file_path, new_contents, opts)
     new_contents = new_contents or "",
     editable = true,
     cwd = opts.cwd,
+    layout = opts.layout,
+    on_resolve = opts.on_resolve,
   })
 end
 

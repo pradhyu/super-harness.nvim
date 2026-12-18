@@ -68,6 +68,15 @@ function M.env_for_session(meta)
       env.VISUAL = env.EDITOR
     end
   end
+  if bin_dir and vim.fn.filereadable(bin_dir .. "/super-harness-hook") == 1 then
+    env.SUPER_HARNESS_HOOK_BIN = bin_dir .. "/super-harness-hook"
+  end
+  local ok_ide, ide = pcall(require, "super_harness.ide")
+  if ok_ide and ide.env_vars then
+    for k, v in pairs(ide.env_vars()) do
+      env[k] = v
+    end
+  end
   return env
 end
 
@@ -384,6 +393,10 @@ function M.teardown()
     M._live_ctx_timer = nil
   end
   M._last_live_ctx_key = nil
+  local ok_ide, ide = pcall(require, "super_harness.ide")
+  if ok_ide and ide.stop then
+    pcall(ide.stop)
+  end
   watcher.stop_all()
   pcall(vim.api.nvim_del_augroup_by_name, "SuperHarnessSyncShield")
 end
@@ -404,6 +417,14 @@ function M.setup()
         bin_install_dir = config.options.rpc.bin_install_dir,
         default_float_border = (config.options.ui.float or {}).border or "rounded",
       })
+    end
+  end
+
+  -- Start native IDE WebSocket Protocol server (Claude Code / VS Code lockfile + live selection + openDiff)
+  if (config.options.ide or {}).enabled ~= false then
+    local ok_ide, ide = pcall(require, "super_harness.ide")
+    if ok_ide and ide.start then
+      pcall(ide.start)
     end
   end
 

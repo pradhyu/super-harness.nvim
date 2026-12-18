@@ -46,6 +46,10 @@ local SUBCOMMANDS = {
   "diff-accept",
   "diff-deny",
   "diff-open",
+  "diff-layout",
+  "explorer",
+  "ide",
+  "hooks",
   "changes",
   "quickfix",
   "comment",
@@ -239,6 +243,44 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.deny_diff()
   elseif sub == "diff-open" then
     sh.open_edit_diff(fargs[2])
+  elseif sub == "diff-layout" then
+    sh.diff_switch_layout(fargs[2])
+  elseif sub == "explorer" then
+    sh.send_explorer(fargs[2] or "send")
+  elseif sub == "ide" then
+    local act = (fargs[2] or "status"):lower()
+    if act == "start" then
+      sh.ide_start()
+    elseif act == "stop" then
+      sh.ide_stop()
+    elseif act == "mention" then
+      local ok_m, cnt = sh.ide_mention(r_opts)
+      log.info(ok_m and string.format("Sent @mention to %d IDE client(s).", cnt) or "No connected IDE WebSocket clients.")
+    else
+      local st = sh.ide_status()
+      log.info(string.format(
+        "IDE WebSocket: %s%s | Clients: %d | Lock: %s",
+        st.running and "running" or "stopped",
+        st.port and (" (127.0.0.1:" .. st.port .. ")") or "",
+        st.clients or 0,
+        st.lock_path or "none"
+      ))
+    end
+  elseif sub == "hooks" then
+    local act = (fargs[2] or "status"):lower()
+    if act == "install-project" or act == "install" then
+      sh.hooks_install("project")
+    elseif act == "install-user" then
+      sh.hooks_install("user")
+    else
+      local st = sh.hooks_status()
+      log.info(string.format(
+        "Lifecycle Hooks: %s | Bin: %s | Events: %d",
+        st.enabled and "enabled" or "disabled",
+        st.hook_bin or "missing",
+        st.events_received or 0
+      ))
+    end
   elseif sub == "changes" then
     local act = fargs[2] and fargs[2]:lower() or "toggle"
     if act == "on" or act == "enable" then
@@ -321,10 +363,14 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
   elseif sub == "status" then
     local active = sh.state.get_active()
     local ref = sh.get_ref_file({ include_disabled = true })
+    local ide_st = sh.ide_status()
+    local hook_st = sh.hooks_status()
     local installed = vim.tbl_map(function(a) return a.name end, adapters.detect_installed())
     log.info(table.concat({
       "Active Session: " .. (active and (active.id .. " [" .. active.state .. "/" .. active.backend .. "]") or "none"),
       "Reference File: " .. (ref and string.format("[%s] (%s)%s", ref.filename, ref.rel_path, ref.enabled == false and " [off]" or "") or "none"),
+      "IDE WebSocket: " .. (ide_st.running and string.format("127.0.0.1:%d (%d client(s))", ide_st.port or 0, ide_st.clients or 0) or "stopped"),
+      "Lifecycle Hooks: " .. string.format("%d event(s) received", hook_st.events_received or 0),
       "Total Sessions: " .. tostring(#sh.state.list()),
       "Installed Agents: " .. (#installed > 0 and table.concat(installed, ", ") or "none"),
       "Context Tray: " .. tostring(#sh.context.tray_list()) .. " item(s) (~" .. log.format_tokens(sh.context.tray_tokens()) .. " tok)",
@@ -377,6 +423,14 @@ end, {
       return { "show", "insert", "toggle", "clear", "set" }
     elseif sub == "log" then
       return { "toggle", "on", "off", "open", "clear", "path" }
+    elseif sub == "ide" then
+      return { "status", "start", "stop", "mention" }
+    elseif sub == "hooks" then
+      return { "status", "install-project", "install-user" }
+    elseif sub == "diff-layout" then
+      return { "inline", "tab", "split" }
+    elseif sub == "explorer" then
+      return { "send", "tray" }
     elseif sub == "reload" then
       return { "keep" }
     elseif sub == "kill" then

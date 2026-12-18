@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# super-harness-hook: Zero-latency lifecycle hook bridge from CLI AI agents
+# (Claude Code, Gemini CLI, OpenCode, etc.) into the host Neovim instance via $NVIM RPC.
+set -euo pipefail
+
+SOCK="${SUPER_HARNESS_SOCKET:-${NVIM:-}}"
+if [ -z "$SOCK" ]; then
+  exit 0
+fi
+
+EVENT_OVERRIDE=""
+if [ "${1:-}" = "--event" ] && [ -n "${2:-}" ]; then
+  EVENT_OVERRIDE="$2"
+fi
+
+PAYLOAD=""
+if [ ! -t 0 ]; then
+  PAYLOAD="$(cat)"
+fi
+
+if [ -z "$PAYLOAD" ]; then
+  if [ -n "$EVENT_OVERRIDE" ]; then
+    PAYLOAD="{\"hook_event_name\":\"$EVENT_OVERRIDE\"}"
+  else
+    PAYLOAD="{}"
+  fi
+fi
+
+export SUPER_HARNESS_HOOK_PAYLOAD="$PAYLOAD"
+export SUPER_HARNESS_HOOK_EVENT="$EVENT_OVERRIDE"
+
+nvim --headless -u NONE -i NONE -n --cmd 'lua local s=vim.env.SUPER_HARNESS_SOCKET; if not s or s=="" then s=vim.env.NVIM end; if not s or s=="" then os.exit(0) end; local ok,t=pcall(vim.json.decode, vim.env.SUPER_HARNESS_HOOK_PAYLOAD or "{}"); if not ok or type(t)~="table" then t={} end; if vim.env.SUPER_HARNESS_HOOK_EVENT and vim.env.SUPER_HARNESS_HOOK_EVENT~="" and not t.hook_event_name then t.hook_event_name=vim.env.SUPER_HARNESS_HOOK_EVENT end; if vim.env.SUPER_HARNESS_ID and vim.env.SUPER_HARNESS_ID~="" and not t.super_harness_id then t.super_harness_id=vim.env.SUPER_HARNESS_ID end; local okc,ch=pcall(vim.fn.sockconnect,"pipe",s,{rpc=true}); if okc and ch and ch>0 then pcall(vim.rpcrequest,ch,"nvim_exec_lua","return require(\"super_harness.hooks\").on_event(...)",{t}); pcall(vim.fn.chanclose,ch) end; os.exit(0)' </dev/null >/dev/null 2>&1 || true

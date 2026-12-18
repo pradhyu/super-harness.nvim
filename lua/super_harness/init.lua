@@ -17,11 +17,14 @@ local hud = require("super_harness.ui.hud")
 local transcript = require("super_harness.ui.transcript")
 local approval = require("super_harness.ui.approval")
 local edit_diff = require("super_harness.ui.edit_diff")
+local explorer = require("super_harness.ui.explorer")
 local changes_sidebar = require("super_harness.ui.changes_sidebar")
 local statusline = require("super_harness.ui.statusline")
 local worktree = require("super_harness.worktree")
 local verify = require("super_harness.verify")
 local session_store = require("super_harness.session_store")
+local ide = require("super_harness.ide")
+local hooks = require("super_harness.hooks")
 local keymaps = require("super_harness.utils.keymaps")
 
 local M = {}
@@ -33,6 +36,9 @@ M.backends = backends
 M.context = context
 M.sync = sync
 M.review_engine = review
+M.ide = ide
+M.hooks = hooks
+M.explorer = explorer
 M.cli = require("harness_neovim")
 M._initialized = false
 M._last_opts = nil
@@ -333,6 +339,24 @@ function M.send_context(kind, opts)
   elseif kind == "changes" then
     item = context.collect_prompt_changes({ cwd = opts.cwd })
   else
+    if explorer.is_explorer_buf(opts.bufnr) then
+      local exp_items = explorer.collect_items(opts.bufnr, opts.cwd)
+      if #exp_items > 0 then
+        if ide.client_count() > 0 then
+          for _, ei in ipairs(exp_items) do
+            if ei.abs_path then
+              ide.send_at_mention(ei.abs_path)
+            end
+          end
+        end
+        return backends.send(opts.prompt or "", {
+          id = opts.id,
+          context_items = exp_items,
+          focus = opts.focus ~= false,
+          submit = submit,
+        })
+      end
+    end
     item = context.collect_file(opts.bufnr)
   end
 
@@ -350,6 +374,22 @@ end
 
 function M.tray_add_current(opts)
   opts = opts or {}
+  if not opts.start_line and not opts.end_line and explorer.is_explorer_buf(opts.bufnr) then
+    local exp_items = explorer.collect_items(opts.bufnr)
+    if #exp_items > 0 then
+      local added = 0
+      for _, ei in ipairs(exp_items) do
+        if context.tray_add(ei) then
+          added = added + 1
+        end
+      end
+      if added > 0 then
+        log.info(string.format("Staged %d explorer item(s) in Context Tray.", added))
+        return true
+      end
+      return false
+    end
+  end
   local item = (opts.start_line and opts.end_line)
       and context.collect_selection(opts.bufnr, opts.start_line, opts.end_line)
     or context.collect_file(opts.bufnr)
@@ -801,6 +841,90 @@ function M.log_clear()
     log.warn("Failed to clear debug log: " .. path)
   end
   return path, ok
+end
+
+--- Native IDE WebSocket server controls
+function M.ide_start(opts)
+  local ok, res = ide.start(vim.tbl_extend("force", opts or {}, { force = true }))
+  if ok then
+    log.info(string.format("IDE WebSocket server listening on 127.0.0.1:%d", res))
+  else
+    log.warn("Failed to start IDE WebSocket server: " .. tostring(res))
+  end
+  return ok, res
+end
+
+function M.ide_stop()
+  ide.stop()
+  log.info("IDE WebSocket server stopped.")
+end
+
+function M.ide_status()
+  return ide.status()
+end
+
+function M.ide_mention(opts)
+  opts = opts or {}
+  local file = opts.file
+  if not file or file == "" then
+    if explorer.is_explorer_buf(opts.bufnr) then
+      local paths = explorer.get_selected_paths(opts.bufnr)
+      if #paths > 0 then
+        local total = 0
+        for _, p in ipairs(paths) do
+          total = total + ide.send_at_mention(p)
+        end
+        return total > 0, total
+      end
+    end
+    local buf = opts.bufnr or vim.api.nvim_get_current_buf()
+    if log.is_code_buffer(buf) then
+      file = vim.api.nvim_buf_get_name(buf)
+    else
+      local ref = state.get_ref_file({ include_disabled = true })
+      file = ref and ref.path or ""
+    end
+  end
+  if not file or file == "" then
+    return false, 0
+  end
+  local n = ide.send_at_mention(file, opts.start_line, opts.end_line)
+  return n > 0, n
+end
+
+function M.hooks_install(scope, root)
+  local ok, res = hooks.install_claude_hooks(scope or "project", root)
+  if ok then
+    log.info("Installed Claude Code lifecycle hooks → " .. res)
+  else
+    log.warn("Failed to install hooks: " .. tostring(res))
+  end
+  return ok, res
+end
+
+function M.hooks_status()
+  return hooks.status()
+end
+
+function M.diff_switch_layout(target_layout)
+  if edit_diff.is_open() then
+    return edit_diff.switch_layout(target_layout) ~= nil
+  end
+  if target_layout == "inline" or target_layout == "tab" or target_layout == "split" then
+    config.options.review = config.options.review or {}
+    config.options.review.edit_diff = config.options.review.edit_diff or {}
+    config.options.review.edit_diff.layout = target_layout
+    log.info("Edit diff default layout → " .. target_layout)
+    return true
+  end
+  return false
+end
+
+function M.send_explorer(mode)
+  if mode == "tray" then
+    return M.tray_add_current()
+  end
+  return M.send_context("file")
 end
 
 return M

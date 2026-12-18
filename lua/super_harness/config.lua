@@ -158,10 +158,10 @@ M.defaults = {
     inline_comments = true, -- render queued review comments inline as virtual lines & signs
     checkpoints = true, -- capture git shadow-tree checkpoint before each prompt turn for instant rewind
     edit_diff = {
-      enabled = true, -- native Neovim side-by-side diff for file edits requiring approval (non-auto mode)
-      auto_open = true, -- automatically open side-by-side diff when agent asks for file edit approval
+      enabled = true, -- native Neovim diff for file edits requiring approval (non-auto mode)
+      auto_open = true, -- automatically open diff when agent asks for file edit approval
       auto_open_when_visible = true, -- also open native diff even when the harness pane is visible on the side
-      layout = "tab", -- "tab" | "split"
+      layout = "tab", -- "tab" | "split" | "inline" (in-buffer virtual diff preview)
     },
   },
 
@@ -191,6 +191,20 @@ M.defaults = {
     set_editor_env = true, -- Set EDITOR/VISUAL to bundled nvim-cli-editor so CLI external-editor shortcuts open in host Neovim
     bin_install_dir = vim.fn.expand("~/.local/bin"),
     write_live_context = true,
+  },
+
+  -- Native IDE WebSocket Protocol Server (Claude Code / VS Code lockfile + live selection_changed + openDiff)
+  ide = {
+    enabled = true,
+    port = 0, -- 0 = OS-assigned ephemeral localhost port
+    lock_dir = "~/.claude/ide",
+    write_lock = true,
+    ide_name = "Neovim (SuperHarness)",
+  },
+
+  -- Zero-latency agent lifecycle hook bridge (PreToolUse / PostToolUse / Notification / Stop -> $NVIM RPC)
+  hooks = {
+    enabled = true,
   },
 
   -- Prompt templates & history
