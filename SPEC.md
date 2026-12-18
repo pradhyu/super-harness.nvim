@@ -44,7 +44,7 @@ Neovim users currently face an uncomfortable choice:
 | **Context Injection**          | None (manual paste)                         | Selected text sent via `chansend` | Custom API prompt formatting          | Basic `/add` file injection | **Multi-Dimension Context Engine** (Treesitter node, LSP diagnostics, Git diff, `@file:range`, quickfix) |
 | **File Collision Shield**      | None (`File changed on disk` alert dialogs) | None / rudimentary `checktime`    | N/A (controls buffer directly)        | Rudimentary auto-reload     | **Active Buffer Sync Shield** (pre-prompt auto-save, libuv file-watchers, zero-dialog safe hot-reload)   |
 | **Diff & Review Experience**   | Read terminal text                          | None (rely on git in CLI)         | Split buffer diff                     | None                        | **Native Review Engine** (Hunk inspector, 3-way diffsplit, quickfix change-list, virtual-text diffs)          |
-| **Bidirectional RPC Synergy**  | None                                        | None                              | Custom Lua functions                  | None                        | **Full Bidirectional Bridge** (Direct integration with `harness-use-neovim` and MCP servers)                  |
+| **Bidirectional RPC Synergy**  | None                                        | WebSocket lockfile only           | Custom Lua functions                  | None                        | **Triple Protocol Stack**: Pure-LuaJIT IDE WebSocket Server (`~/.claude/ide/*.lock` + `selection_changed` + `openDiff`), Zero-Latency Lifecycle Hooks (`bin/super-harness-hook`), and Bundled `nvim-cli` + `nvim-mcp` LSP RPC |
 | **Multi-Session & Swarms**     | Unmanaged terminal buffers                  | Single session                    | Single active thread                  | Single session              | **Named Multi-Session Manager** (e.g., Background Reviewer, Active Feature Builder, Quick Ask)                |
 | **Statusline & UI Feedback**   | Static terminal status                      | Minimal                           | Spinners on floating window           | None                        | **Live Agent State Detection** (Idle, Thinking, Executing, Awaiting Approval, Errored)                        |
 | **Detached / Daemon Sessions** | Lost if Neovim closes                       | Lost                              | Lost                                  | Lost                        | **Pluggable Session Backends** (Built-in Neovim PTY, Tmux, Zellij, or LibUV daemon)                           |
@@ -183,28 +183,36 @@ When an agent changes 5 files across your repository, looking at terminal logs i
 
 ---
 
-### Pillar VI: Bidirectional Agent-to-Editor Protocol & Synergy with `harness-use-neovim`
+### Pillar VI: Bidirectional Agent-to-Editor Protocols (IDE WebSocket, Lifecycle Hooks & `nvim-cli` / MCP)
 
-Neovim shouldn't just be a passive display for the agent; the agent should be able to reach into Neovim, and Neovim should respond.
+Neovim shouldn't just be a passive display for the agent; the agent should natively see editor state, propose diffs before disk writes, and push instant lifecycle events without fragile terminal polling.
 
-1. **Synergy with `harness-use-neovim`**:
-   - `harness-use-neovim` already provides the reverse RPC pipe: a CLI tool and RPC bridge for external scripts to control the host Neovim instance (`$NVIM` socket).
-   - `super-harness.nvim` seamlessly injects the active Neovim socket (`NVIM_LISTEN_ADDRESS` / `NVIM`) into the agent's subshell environment.
-   - This enables CLI agents (via custom tools or MCP sidecars) to:
-     - Query open buffers and cursor positions directly via RPC.
-     - Tell Neovim to open a specific file and highlight a line (`nvim-cli open file.lua:10`).
-     - Request user selection or confirmation inside Neovim's native floating UI (`vim.ui.select` / `vim.ui.input`).
+1. **Native IDE WebSocket Protocol Server (`lua/super_harness/ide/`)**:
+   - Pure-LuaJIT RFC 6455 WebSocket server over `vim.uv.new_tcp()` bound to `127.0.0.1:<ephemeral_port>` (zero external binaries).
+   - Atomically writes `~/.claude/ide/<port>.lock` (with `pid`, `workspaceFolders`, `transport = "ws"`, `authToken`, cleaned up on exit/reload) and injects `CLAUDE_CODE_SSE_PORT` + `ENABLE_IDE_INTEGRATION=true` into spawned sessions.
+   - **Editor → Agent live push**: Debounced `selection_changed` notifications (cursor + visual selection) and structured `at_mentioned` notifications.
+   - **Agent → Editor MCP tools over WebSocket**: `openDiff` (wires directly into `ui/edit_diff.lua` and returns `FILE_SAVED` + user-edited contents or `DIFF_REJECTED`), `openFile`, `close_tab`, `closeAllDiffTabs`, `getCurrentSelection`, `getLatestSelection`, `getOpenEditors`, `getWorkspaceFolders`, `getDiagnostics`, `checkDocumentDirty`, and `saveDocument`.
 
-2. **Agent Telemetry & State Detection**:
-   - Monitors terminal ANSI output and PTY state using pattern recognition:
-     - **Thinking**: Agent is waiting for model stream.
-     - **Tool Executing**: Agent is running bash commands or editing files.
-     - **Awaiting User Input**: Agent has prompted the user for permission or input.
-     - **Idle / Done**: Turn completed.
-   - Exposes these states to:
-     - Statusline (Lualine, Heirline, Mini.statusline).
-     - Winbar indicators.
-     - Desktop notifications (`vim.notify` or system notifications via `libnotify` / Omarchy desktop alerts).
+2. **Zero-Latency Lifecycle Hook Bridge (`lua/super_harness/hooks.lua` + `bin/super-harness-hook`)**:
+   - Executable hook script `bin/super-harness-hook` forwards standard agent hook JSON (`PreToolUse`, `PostToolUse`, `Notification`, `PermissionRequest`, `Stop`, `SubagentStop`) directly into the host Neovim instance over `$NVIM` RPC.
+   - Eliminates polling latency: `PreToolUse` flushes dirty buffers & sets `executing`, `PostToolUse` triggers instant `:checktime` + inline hunk/sidebar refresh, `Notification` triggers immediate attention UI, and `Stop` transitions to `idle` & dispatches queued follow-up prompts.
+   - One-command installer: `:SuperHarness hooks install-project` (`.claude/settings.local.json`) or `install-user` (`~/.claude/settings.json`).
+
+3. **Bundled `nvim-cli` & `nvim-mcp` RPC Bridge (`bin/nvim-cli`, `bin/nvim-mcp`, `lua/harness_neovim/`)**:
+   - Automatically exports `$NVIM`, `$SUPER_HARNESS_SOCKET`, `$EDITOR`/`$VISUAL`, and prepends `bin/` to `$PATH` in every spawned PTY.
+   - Exposes semantic LSP RPC endpoints (`lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`) and interactive `neovim_open_diff` / `neovim_close_diff` MCP tools.
+
+4. **Originating `[filename]` Reference Badge & File-Explorer Integration**:
+   - Automatically tracks the originating code buffer as a live `[filename]` badge in docked `winbar`, floating `title`/`footer`, and Prompt Composer, with `<M-r>` (insert `@path`) and `<M-t>` (toggle).
+   - Native file-explorer integration (`lua/super_harness/ui/explorer.lua`) for **`neo-tree`**, **`snacks.explorer`**, **`oil.nvim`**, **`nvim-tree`**, and **`netrw`** — `<leader>af` / `<leader>at` / `:SuperHarness explorer` send or stage selected files/folders directly.
+
+5. **Native Edit Diff Engine: Side-by-Side Tab & In-Buffer Virtual Diff Preview (`lua/super_harness/ui/edit_diff.lua`)**:
+   - Supports `"tab"` (side-by-side editable diff), `"split"`, and **`"inline"`** (in-buffer virtual diff preview via `vim.diff` + extmark deletion highlights + `virt_lines` additions, `]c`/`[c` hunk jumping, and zero layout disruption).
+   - Switch live between inline virtual preview and side-by-side tab diff at any time with **`S`** / **`I`** without losing the pending edit.
+
+6. **Toggleable Repo-Local Markdown Debug Log (`lua/super_harness/utils/log.lua`)**:
+   - Off by default; toggle live with `:SuperHarness log on|off|toggle|open|clear|path`.
+   - Writes human-readable Markdown traces to `<repo>/.log/super-harness.md` (automatically excluded via `.git/info/exclude` so `git status` stays clean) and persists across `:SuperHarness reload keep`.
 
 ---
 
@@ -232,49 +240,39 @@ super-harness.nvim/
 ├── LICENSE
 ├── README.md
 ├── SPEC.md                           <-- You are here
+├── bin/
+│   ├── nvim-cli                      <-- Bundled Neovim RPC CLI
+│   ├── nvim-cli-editor               <-- $EDITOR/$VISUAL wrapper opening host Neovim
+│   ├── nvim-mcp                      <-- Zero-dependency LuaJIT MCP server (LSP + open_diff)
+│   └── super-harness-hook            <-- Zero-latency agent lifecycle hook bridge
 ├── doc/
 │   └── super-harness.txt             <-- Vimdoc documentation
 ├── plugin/
-│   └── super_harness.lua             <-- Ex-commands and autocmd registration
+│   └── super_harness.lua             <-- Ex-commands & tab completions (:SuperHarness, :SuperHarnessReload)
+├── tests/
+│   ├── run_tests.sh                  <-- Headless Neovim test runner (8 suites)
+│   └── test_*_spec.lua               <-- Unit, integration, WebSocket, hook & perf specs
 └── lua/
+    ├── harness_neovim/               <-- Bundled Neovim RPC API layer
     └── super_harness/
-        ├── init.lua                  <-- Entry point: setup(), reload()
-        ├── config.lua                <-- Options normalization & validation
-        ├── state.lua                 <-- Session registry and active harness state
-        ├── adapters/                 <-- Agent adapters
-        │   ├── init.lua              <-- Adapter loader & interface
-        │   ├── antigravity.lua       <-- Google Antigravity adapter (agy)
-        │   ├── claude.lua            <-- Anthropic Claude Code adapter
-        │   ├── aider.lua             <-- Aider adapter
-        │   ├── goose.lua             <-- Goose CLI adapter
-        │   └── custom.lua            <-- Generic shell / custom CLI adapter
-        ├── backends/                 <-- Execution environments
-        │   ├── init.lua              <-- Backend interface
-        │   ├── nvim_term.lua         <-- Built-in Neovim PTY (:terminal)
-        │   ├── tmux.lua              <-- Tmux pane / window backend
-        │   └── zellij.lua            <-- Zellij session backend
-        ├── context/                  <-- Context extraction pipeline
-        │   ├── init.lua              <-- Context builder
-        │   ├── treesitter.lua        <-- AST node extraction
-        │   ├── lsp.lua               <-- Diagnostics & symbol extraction
-        │   ├── git.lua               <-- Diff & repo state extraction
-        │   └── sanitizer.lua         <-- Bracketed paste & prompt escaping
-        ├── sync/                     <-- Buffer synchronization & safety
-        │   ├── init.lua              <-- Sync coordinator
-        │   ├── watcher.lua           <-- libuv file event watcher
-        │   └── reloader.lua          <-- Safe checktime & conflict resolver
-        ├── review/                   <-- Review & Diff Engine
-        │   ├── init.lua              <-- Turn diff tracker
-        │   ├── diffsplit.lua         <-- 3-way side-by-side diff
-        │   └── quickfix.lua          <-- Changed files list & hunk stepper
-        ├── ui/                       <-- Windowing & UI components
-        │   ├── window.lua            <-- Float, split, and drawer management
-        │   ├── input.lua             <-- Floating vim prompt input buffer
-        │   ├── picker.lua            <-- Session & adapter pickers
-        │   └── statusline.lua        <-- Lualine / statusline integration
-        └── utils/                    <-- Helper functions
-            ├── log.lua               <-- Structured logging
-            └── keymaps.lua           <-- Ergonomic keymap registration
+        ├── init.lua                  <-- Entry point: setup(), reload(), public API
+        ├── config.lua                <-- Options normalization & project config
+        ├── state.lua                 <-- Session registry, ref_file & pending selection
+        ├── hooks.lua                 <-- Lifecycle hook dispatcher & Claude settings installer
+        ├── worktree.lua              <-- Git worktree Arena / Swarm mode
+        ├── verify.lua                <-- Self-healing TDD verify loop
+        ├── session_store.lua         <-- Workspace session persistence & restore
+        ├── ide/                      <-- Native IDE WebSocket Protocol Server
+        │   ├── ws.lua                <-- Pure-LuaJIT RFC 6455 WebSocket server
+        │   └── init.lua              <-- Lockfile, selection_changed, at_mentioned & MCP tools
+        ├── adapters/                 <-- 13+ Agent adapters (Antigravity, Claude, Codex, OpenCode, ...)
+        ├── backends/                 <-- nvim_term (PTY), tmux, zellij
+        ├── context/                  <-- Treesitter, LSP, git, sanitizer, @-tokens & Context Tray
+        ├── sync/                     <-- Buffer Sync Shield (libuv watcher & safe reloader)
+        ├── review/                   <-- Shadow-tree checkpoints, inline hunks, diffsplit, quickfix
+        ├── ui/                       <-- window, input, inline_prompt, edit_diff, approval, explorer,
+        │                             <-- hud, transcript, changes_sidebar, cheatsheet, picker, statusline
+        └── utils/                    <-- Markdown debug log (log.lua) & keymaps.lua
 ```
 
 ---
@@ -363,40 +361,49 @@ require("super_harness").setup({
 
 ### 5.2 User Commands (`:SuperHarness ...`)
 
-- `:SuperHarness` (or `:SuperHarness toggle`): Toggle the primary agent window.
-- `:SuperHarness open [adapter] [layout]`: Open a specific agent (e.g. `:SuperHarness open claude float`).
-- `:SuperHarness send [text]`: Send prompt string to active session.
-- `:SuperHarness send-context [selection|buffer|diagnostics|diff]`: Send contextual payload.
-- `:SuperHarness review`: Open the review diffsplit / quickfix viewer for agent edits.
-- `:SuperHarness sessions`: Open interactive session manager.
-- `:SuperHarness kill`: Terminate current agent session.
+- `:SuperHarness` / `:SuperHarness toggle [adapter] [layout]`: Toggle the primary agent window.
+- `:SuperHarness open [adapter] [layout] [name]`: Spawn a new agent session.
+- `:SuperHarness layout [toggle|side|right|left|float|bottom|tab|cycle|pick]`: Move/toggle harness layout.
+- `:SuperHarness send [text]` / `:SuperHarness compose` / `:SuperHarness inline`: Send prompt, open Vim Prompt Composer, or open cursor-anchored inline edit bar.
+- `:SuperHarness send-context [selection|file|scope|diagnostics|diff|staged|buffers|quickfix|term|log|test|img|changes|tray]`: Send contextual payload.
+- `:SuperHarness ref [show|insert|toggle|clear|set]`: Manage originating `[filename]` reference badge.
+- `:SuperHarness explorer [send|tray]`: Send or stage selected file(s)/folder from `neo-tree`, `snacks.explorer`, `oil.nvim`, `nvim-tree`, or `netrw`.
+- `:SuperHarness diff-open` / `diff-accept [always]` / `diff-deny` / `diff-layout [inline|tab|split]`: Control native edit diff previews.
+- `:SuperHarness ide [status|start|stop|mention]`: Control the native IDE WebSocket protocol server.
+- `:SuperHarness hooks [status|install-project|install-user]`: Inspect or install zero-latency agent lifecycle hooks.
+- `:SuperHarness log [toggle|on|off|open|clear|path]`: Control repo-local Markdown debug logging (`.log/super-harness.md`).
+- `:SuperHarness review` / `rewind` / `changes` / `hud` / `qa` / `arena` / `verify` / `verify-loop`: Review, rewind, transcripts, multi-agent arena, and TDD loop.
+- `:SuperHarness reload [keep]` / `:SuperHarnessReload [keep]`: Hot-reload cleanly (optionally preserving active sessions & debug logging).
+- `:SuperHarness status` / `sessions` / `kill [id|all]`.
 
 ---
 
 ## 6. Implementation Milestones & Roadmap
 
 ### Phase 1: Core Harness Foundation (MVP)
-- [ ] Implement `config.lua` and option normalization.
-- [ ] Implement `backends/nvim_term.lua` (PTY creation, buffer management, layout management).
-- [ ] Implement `adapters/` for `antigravity` and `claude`.
-- [ ] Implement Smart Modal Escape and ergonomic keymaps.
-- [ ] Basic prompt injection with bracketed paste protection.
+- [x] Implement `config.lua` and option normalization.
+- [x] Implement `backends/nvim_term.lua` (PTY creation, buffer management, layout management).
+- [x] Implement `adapters/` for 13+ CLIs (`antigravity`, `claude`, `codex`, `opencode`, `gemini`, `aider`, `goose`, custom).
+- [x] Implement Smart Modal Escape and ergonomic keymaps.
+- [x] Prompt injection with bracketed paste protection & floating Markdown Prompt Composer.
 
 ### Phase 2: Context Pipeline & Buffer Sync Shield
-- [ ] Implement `context/treesitter.lua` (AST node scoping) and `context/lsp.lua` (diagnostics packager).
-- [ ] Implement `sync/watcher.lua` with `uv.fs_event` and `sync/reloader.lua` with atomic `:checktime` reload.
-- [ ] Pre-send buffer flush (`:wall` safe wrapper).
+- [x] Implement `context/treesitter.lua` (AST node scoping) and `context/lsp.lua` (diagnostics packager).
+- [x] Implement `sync/watcher.lua` with `uv.fs_event` and `sync/reloader.lua` with atomic `:checktime` reload & conflict diff guard.
+- [x] Pre-send buffer flush (`:update` safe wrapper) & originating `[filename]` ref tracking.
 
-### Phase 3: Review & Diff Engine
-- [ ] Implement git change snapshotting before and after agent prompt turns.
-- [ ] Create interactive review UI with quickfix navigation and 3-way `:diffsplit`.
-- [ ] One-key hunk accept / reject operations.
+### Phase 3: Review, Checkpoints & Native Diff Engine
+- [x] Implement git shadow-tree checkpoints before each prompt turn for instant rewind.
+- [x] Create interactive review UI with quickfix navigation, inline hunks, PR comments, and 3-way `:diffsplit`.
+- [x] Native pre-write Edit Diff with both side-by-side tab/split and in-buffer virtual diff preview (`layout = "inline"`, live `S`/`I` switch).
 
-### Phase 4: Bidirectional RPC & Multi-Session Swarms
-- [ ] Export `$NVIM` socket into adapter environment and integrate with `harness-use-neovim`.
-- [ ] Implement multi-session manager with naming, background execution, and picker integration.
-- [ ] Implement agent status detector (Thinking / Tool Running / Awaiting Input) and Lualine/Heirline component.
-- [ ] Tmux / Zellij detached backend support.
+### Phase 4: Bidirectional Protocols, Swarms & IDE-Class Integration
+- [x] Bundle `bin/nvim-cli`, `bin/nvim-mcp` (LSP + `neovim_open_diff`), and `lua/harness_neovim/`.
+- [x] Pure-LuaJIT Native IDE WebSocket Protocol server (`~/.claude/ide/<port>.lock`, `selection_changed`, `at_mentioned`, `openDiff`).
+- [x] Zero-latency Lifecycle Hook Bridge (`bin/super-harness-hook` + `hooks.lua`).
+- [x] File-explorer integration (`neo-tree`, `snacks.explorer`, `oil.nvim`, `nvim-tree`, `netrw`) & repo-local Markdown debug log.
+- [x] Multi-session manager, Worktree Arena, TDD Verify loop, Q&A transcripts, Tmux & Zellij backends.
+- [ ] Phase 5 (Planned): Native ACP (Agent Client Protocol) stdio backend with mid-session model switching & interactive plan review UI.
 
 ---
 
