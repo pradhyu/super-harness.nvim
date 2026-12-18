@@ -568,6 +568,7 @@ function M.spawn(adapter, opts)
   sess.job_id = job_id
   sess.state = "idle"
   state.add(sess)
+  log.trace("session", string.format("Spawned `%s` (adapter=%s, layout=%s, win=%s)", id, adapter.name, layout, tostring(winid)))
   window.attach_term_keymaps(sess)
   window.update_chrome(sess)
   vim.schedule(function()

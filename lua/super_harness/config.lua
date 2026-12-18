@@ -222,6 +222,15 @@ M.defaults = {
   -- Load repo-local .superharness.json / .superharness.lua
   project_config = true,
   debug = false,
+
+  -- Optional toggleable Markdown debug log (writes to <repo>/.log/super-harness.md when enabled)
+  logging = {
+    enabled = false, -- off by default; toggle live with :SuperHarness log on|off|toggle|open|clear
+    dir = ".log", -- folder relative to project root (or absolute path)
+    filename = "super-harness.md",
+    git_exclude = true, -- auto-add dir to .git/info/exclude so git status stays clean
+    max_size_kb = 1024, -- auto-reset when exceeding size cap
+  },
 }
 
 M.options = vim.deepcopy(M.defaults)
@@ -266,6 +275,7 @@ function M.setup(opts)
     end
   end
   log.debug_enabled = merged.debug == true
+  log.configure_file_log(merged.logging)
   M.options = merged
   return M.options
 end

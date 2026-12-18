@@ -59,6 +59,7 @@ function M.reload(opts)
   opts = opts or {}
   local keep_sessions = opts.keep_sessions == true
   local saved_opts = M._last_opts
+  local saved_file_log = vim.deepcopy(log.file_log)
 
   local saved_state = nil
   if keep_sessions then
@@ -106,6 +107,12 @@ function M.reload(opts)
 
   local fresh = require("super_harness")
   fresh.setup(saved_opts)
+  if saved_file_log and saved_file_log.enabled then
+    local fresh_log = require("super_harness.utils.log")
+    fresh.config.options.logging = fresh.config.options.logging or {}
+    fresh.config.options.logging.enabled = true
+    fresh_log.configure_file_log(saved_file_log)
+  end
 
   if saved_state then
     fresh.state.sessions = saved_state.sessions or {}
@@ -130,7 +137,8 @@ function M.reload(opts)
   vim.g.loaded_super_harness = nil
   pcall(vim.cmd, "runtime plugin/super_harness.lua")
 
-  log.info(keep_sessions and "super-harness.nvim reloaded cleanly (active sessions preserved)." or "super-harness.nvim reloaded cleanly.")
+  local fresh_log = require("super_harness.utils.log")
+  fresh_log.info(keep_sessions and "super-harness.nvim reloaded cleanly (active sessions preserved)." or "super-harness.nvim reloaded cleanly.")
   return fresh
 end
 
@@ -741,6 +749,59 @@ end
 
 function M.statusline()
   return statusline.get()
+end
+
+--- Toggle or set repo-local Markdown debug logging (.log/super-harness.md)
+---@param enabled? boolean
+---@return boolean enabled, string path
+function M.log_toggle(enabled)
+  config.options.logging = config.options.logging or {}
+  local next_val
+  if enabled == nil then
+    next_val = not (log.file_log.enabled == true)
+  else
+    next_val = enabled == true
+  end
+  config.options.logging.enabled = next_val
+  log.configure_file_log(config.options.logging)
+  local path = log.get_log_path()
+  if next_val then
+    log.write_log("INFO", "Markdown debug logging enabled", "log")
+    log.info("Debug log enabled → " .. path)
+  else
+    log.info("Debug log disabled.")
+  end
+  return next_val, path
+end
+
+--- Return the active Markdown debug log path
+---@return string
+function M.log_path()
+  return select(1, log.get_log_path())
+end
+
+--- Open the Markdown debug log in a Neovim buffer
+---@return boolean
+function M.log_open()
+  local path = log.get_log_path()
+  if vim.fn.filereadable(path) ~= 1 then
+    log.clear_log()
+  end
+  sync.open_file(path)
+  pcall(vim.cmd, "normal! G")
+  return true
+end
+
+--- Clear / reset the Markdown debug log file
+---@return string path, boolean ok
+function M.log_clear()
+  local path, ok = log.clear_log()
+  if ok then
+    log.info("Cleared debug log: " .. path)
+  else
+    log.warn("Failed to clear debug log: " .. path)
+  end
+  return path, ok
 end
 
 return M

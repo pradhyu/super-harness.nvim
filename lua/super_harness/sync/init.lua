@@ -156,6 +156,7 @@ function M.capture_ref_file(bufnr, opts)
     enabled = enabled,
   })
   if changed then
+    log.trace("ref_file", string.format("Captured [%s] (`%s`, enabled=%s)", filename, rel_path, tostring(enabled)))
     local ok_w, win_ui = pcall(require, "super_harness.ui.window")
     if ok_w and win_ui.refresh_all_chrome then
       pcall(win_ui.refresh_all_chrome)

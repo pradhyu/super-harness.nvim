@@ -9,10 +9,256 @@ M.levels = {
 
 M.debug_enabled = false
 
+M.file_log = {
+  enabled = false,
+  dir = ".log",
+  filename = "super-harness.md",
+  git_exclude = true,
+  max_size_kb = 1024,
+  root = nil,
+}
+
+local _git_excluded_roots = {}
+
+local function resolve_log_root(root)
+  if type(root) == "string" and root ~= "" then
+    return root
+  end
+  if type(M.file_log.root) == "string" and M.file_log.root ~= "" then
+    return M.file_log.root
+  end
+  local ok_git, git = pcall(require, "super_harness.context.git")
+  if ok_git and git.project_root then
+    local ok_r, r = pcall(git.project_root)
+    if ok_r and type(r) == "string" and r ~= "" then
+      return r
+    end
+  end
+  return vim.fn.getcwd()
+end
+
+local function is_abs_path(p)
+  return type(p) == "string" and (p:sub(1, 1) == "/" or p:match("^%a:[/\\]") ~= nil)
+end
+
+--- Resolve the active Markdown debug log path (<project_root>/.log/super-harness.md by default)
+---@param root? string
+---@return string path, string root_dir
+function M.get_log_path(root)
+  local base_root = resolve_log_root(root)
+  local dir = M.file_log.dir or ".log"
+  local filename = M.file_log.filename or "super-harness.md"
+  local full_dir
+  if is_abs_path(dir) then
+    full_dir = dir:gsub("/+$", "")
+  else
+    full_dir = base_root:gsub("/+$", "") .. "/" .. dir:gsub("^/+", ""):gsub("/+$", "")
+  end
+  return full_dir .. "/" .. filename, base_root
+end
+
+--- Ensure relative log dir (e.g. `.log/`) is listed in `.git/info/exclude` so git status stays clean
+---@param root string
+---@param dir string
+local function ensure_git_exclude(root, dir)
+  if not M.file_log.git_exclude or not root or root == "" or is_abs_path(dir) then
+    return
+  end
+  local clean_dir = dir:gsub("^%./", ""):gsub("^/+", ""):gsub("/+$", "")
+  if clean_dir == "" then
+    return
+  end
+  local cache_key = root .. "|" .. clean_dir
+  if _git_excluded_roots[cache_key] then
+    return
+  end
+  _git_excluded_roots[cache_key] = true
+
+  local git_entry = root:gsub("/+$", "") .. "/.git"
+  local git_dir = nil
+  if vim.fn.isdirectory(git_entry) == 1 then
+    git_dir = git_entry
+  elseif vim.fn.filereadable(git_entry) == 1 then
+    local ok_r, lines = pcall(vim.fn.readfile, git_entry, "", 1)
+    local gd = ok_r and lines and lines[1] and lines[1]:match("^gitdir:%s*(.+)$")
+    if gd and gd ~= "" then
+      gd = vim.trim(gd)
+      git_dir = is_abs_path(gd) and gd or (root:gsub("/+$", "") .. "/" .. gd)
+    end
+  end
+  if not git_dir then
+    return
+  end
+
+  local exclude_path = git_dir:gsub("/+$", "") .. "/info/exclude"
+  local pattern = clean_dir .. "/"
+  local existing = {}
+  if vim.fn.filereadable(exclude_path) == 1 then
+    local ok_r, lines = pcall(vim.fn.readfile, exclude_path)
+    if ok_r and type(lines) == "table" then
+      existing = lines
+      for _, line in ipairs(lines) do
+        local t = vim.trim(line)
+        if t == pattern or t == clean_dir or t == ("/" .. pattern) or t == ("/" .. clean_dir) then
+          return
+        end
+      end
+    end
+  end
+  if M.ensure_dir(exclude_path) then
+    local f = io.open(exclude_path, "a")
+    if f then
+      if #existing > 0 and existing[#existing] ~= "" then
+        f:write("\n")
+      end
+      f:write("# SuperHarness debug logs\n" .. pattern .. "\n")
+      f:close()
+    end
+  end
+end
+
+local function write_md_header(f, root_dir)
+  f:write("# SuperHarness Debug Log\n\n")
+  f:write(string.format("- **Started:** `%s`\n", os.date("%Y-%m-%d %H:%M:%S")))
+  f:write(string.format("- **Workspace:** `%s`\n\n", tostring(root_dir or "")))
+  f:write("---\n\n")
+end
+
+--- Configure toggleable Markdown file logging
+---@param opts? table
+function M.configure_file_log(opts)
+  if type(opts) ~= "table" then
+    return
+  end
+  if opts.enabled ~= nil then
+    M.file_log.enabled = opts.enabled == true
+  end
+  if type(opts.dir) == "string" and opts.dir ~= "" then
+    M.file_log.dir = opts.dir
+  end
+  if type(opts.filename) == "string" and opts.filename ~= "" then
+    M.file_log.filename = opts.filename
+  end
+  if opts.git_exclude ~= nil then
+    M.file_log.git_exclude = opts.git_exclude ~= false
+  end
+  if tonumber(opts.max_size_kb) then
+    M.file_log.max_size_kb = math.max(16, tonumber(opts.max_size_kb))
+  end
+  if opts.root ~= nil then
+    M.file_log.root = (type(opts.root) == "string" and opts.root ~= "") and opts.root or nil
+  end
+end
+
+local function level_to_name(level)
+  if level == vim.log.levels.ERROR then
+    return "ERROR"
+  elseif level == vim.log.levels.WARN then
+    return "WARN"
+  elseif level == vim.log.levels.DEBUG then
+    return "DEBUG"
+  end
+  return "INFO"
+end
+
+--- Append a formatted Markdown entry to the debug log file when file logging is enabled
+---@param level_name string
+---@param msg string
+---@param tag? string
+---@param details? any
+---@return boolean
+function M.write_log(level_name, msg, tag, details)
+  if not M.file_log.enabled then
+    return false
+  end
+  local path, root_dir = M.get_log_path()
+  if not M.ensure_dir(path) then
+    return false
+  end
+  ensure_git_exclude(root_dir, M.file_log.dir or ".log")
+
+  local max_bytes = (M.file_log.max_size_kb or 1024) * 1024
+  local fsize = vim.fn.getfsize(path)
+  local need_header = (fsize <= 0) or (fsize > max_bytes)
+  local mode = need_header and "w" or "a"
+  local f = io.open(path, mode)
+  if not f then
+    return false
+  end
+  if need_header then
+    write_md_header(f, root_dir)
+  end
+
+  local ts = os.date("%H:%M:%S")
+  local tag_str = (tag and tag ~= "") and string.format(" `%s` —", tostring(tag)) or ""
+  local clean_msg = tostring(msg or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local first_line, rest = clean_msg:match("^([^\n]*)\n(.*)$")
+  if first_line then
+    f:write(string.format("- `%s` **[%s]**%s %s\n", ts, level_name, tag_str, first_line))
+    f:write("  ```text\n")
+    for _, l in ipairs(vim.split(rest, "\n", { plain = true })) do
+      f:write("  " .. l .. "\n")
+    end
+    f:write("  ```\n")
+  else
+    f:write(string.format("- `%s` **[%s]**%s %s\n", ts, level_name, tag_str, clean_msg))
+  end
+
+  if details ~= nil then
+    local d_str
+    if type(details) == "table" then
+      d_str = vim.inspect(details)
+    else
+      d_str = tostring(details)
+    end
+    if vim.trim(d_str) ~= "" then
+      local fence = type(details) == "table" and "lua" or "text"
+      f:write("  ```" .. fence .. "\n")
+      for _, l in ipairs(vim.split(d_str:gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })) do
+        f:write("  " .. l .. "\n")
+      end
+      f:write("  ```\n")
+    end
+  end
+
+  f:close()
+  return true
+end
+
+--- Write a trace entry ONLY to the Markdown debug log (never spams vim.notify)
+---@param tag string
+---@param msg string
+---@param details? any
+function M.trace(tag, msg, details)
+  if M.file_log.enabled then
+    pcall(M.write_log, "TRACE", msg, tag, details)
+  end
+end
+
+--- Clear / reset the Markdown debug log file
+---@param root? string
+---@return string path, boolean ok
+function M.clear_log(root)
+  local path, root_dir = M.get_log_path(root)
+  if not M.ensure_dir(path) then
+    return path, false
+  end
+  local f = io.open(path, "w")
+  if not f then
+    return path, false
+  end
+  write_md_header(f, root_dir)
+  f:close()
+  return path, true
+end
+
 --- Structured notification helper
 ---@param msg string
 ---@param level? integer
 function M.notify(msg, level)
+  if M.file_log.enabled then
+    pcall(M.write_log, level_to_name(level), tostring(msg))
+  end
   vim.schedule(function()
     vim.notify(tostring(msg), level or vim.log.levels.INFO, { title = "SuperHarness" })
   end)
@@ -21,6 +267,8 @@ end
 function M.debug(msg)
   if M.debug_enabled then
     M.notify("[DEBUG] " .. tostring(msg), vim.log.levels.DEBUG)
+  elseif M.file_log.enabled then
+    pcall(M.write_log, "DEBUG", tostring(msg))
   end
 end
 

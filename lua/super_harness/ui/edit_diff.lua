@@ -471,19 +471,24 @@ function M.parse_tui_edit(screen_text, cwd, prompt)
 
   local abs_path, exists = resolve_file_path(file_token, cwd)
   if not abs_path then
+    log.trace("edit_diff", string.format("Could not resolve file token %q", tostring(file_token)))
     return nil
   end
 
   local hunks = parse_diff_hunks(lines)
   if #hunks == 0 then
+    log.trace("edit_diff", string.format("Detected edit intent for `%s` but parsed 0 diff hunks", abs_path))
     return nil
   end
 
   local orig_lines = read_original_lines(abs_path)
   local proposed_lines, applied = M.apply_hunks(orig_lines, hunks)
   if not applied or not proposed_lines then
+    log.trace("edit_diff", string.format("Failed to apply %d hunk(s) onto `%s`", #hunks, abs_path))
     return nil
   end
+
+  log.trace("edit_diff", string.format("Parsed pending edit for `%s` (%d hunk(s))", abs_path, #hunks))
 
   local classes = M.classify_options(prompt)
   return {

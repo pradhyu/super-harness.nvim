@@ -68,6 +68,7 @@ local SUBCOMMANDS = {
   "zoom",
   "kill",
   "install-cli",
+  "log",
   "status",
   "reload",
 }
@@ -298,8 +299,25 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     else
       log.error(msg)
     end
+  elseif sub == "log" then
+    local act = (fargs[2] or "toggle"):lower()
+    if act == "on" or act == "enable" or act == "true" then
+      sh.log_toggle(true)
+    elseif act == "off" or act == "disable" or act == "false" then
+      sh.log_toggle(false)
+    elseif act == "open" or act == "show" or act == "view" then
+      sh.log_open()
+    elseif act == "clear" or act == "reset" then
+      sh.log_clear()
+    elseif act == "path" or act == "status" then
+      local state_lbl = log.file_log.enabled and "enabled" or "disabled"
+      log.info(string.format("Debug log (%s): %s", state_lbl, sh.log_path()))
+    else
+      sh.log_toggle()
+    end
   elseif sub == "reload" then
-    sh.reload()
+    local keep = (fargs[2] or ""):lower() == "keep"
+    sh.reload({ keep_sessions = keep })
   elseif sub == "status" then
     local active = sh.state.get_active()
     local ref = sh.get_ref_file({ include_disabled = true })
@@ -357,6 +375,10 @@ end, {
       return { "show", "add", "clear", "send" }
     elseif sub == "ref" then
       return { "show", "insert", "toggle", "clear", "set" }
+    elseif sub == "log" then
+      return { "toggle", "on", "off", "open", "clear", "path" }
+    elseif sub == "reload" then
+      return { "keep" }
     elseif sub == "kill" then
       local ids = vim.tbl_map(function(s) return s.id end, sh.state.list())
       table.insert(ids, "all")
@@ -370,4 +392,10 @@ end, {
 vim.api.nvim_create_user_command("SuperHarnessReload", function(cmd_opts)
   local keep = (cmd_opts.args or ""):lower() == "keep"
   get_sh().reload({ keep_sessions = keep })
-end, { nargs = "?", desc = "Hot-reload super-harness.nvim without restarting Neovim (pass 'keep' to preserve live sessions)" })
+end, {
+  nargs = "?",
+  complete = function()
+    return { "keep" }
+  end,
+  desc = "Hot-reload super-harness.nvim without restarting Neovim (pass 'keep' to preserve live sessions)",
+})

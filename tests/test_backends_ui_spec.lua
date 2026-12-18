@@ -863,6 +863,41 @@ assert_true(ap_quick_called ~= nil and ap_quick_called.idx == 1, "approval popup
 
 vim.fn.delete(ed_dir, "rf")
 
+-- Toggleable repo-local Markdown debug log (.log/super-harness.md)
+local log_mod = require("super_harness.utils.log")
+local log_repo = vim.fn.tempname() .. "_mdlog_repo"
+vim.fn.mkdir(log_repo .. "/.git/info", "p")
+log_mod.configure_file_log({ enabled = false, root = log_repo, dir = ".log", filename = "super-harness.md", git_exclude = true })
+assert_eq(log_mod.file_log.enabled, false, "markdown file logging starts disabled by default")
+log_mod.trace("test", "should not write when disabled")
+assert_eq(vim.fn.filereadable(log_repo .. "/.log/super-harness.md"), 0, "no log file created while disabled")
+
+vim.cmd("SuperHarness log on")
+assert_eq(log_mod.file_log.enabled, true, ":SuperHarness log on enables markdown file logging")
+log_mod.trace("ref_file", "Captured `[demo.lua]`", { bufnr = 7, enabled = true })
+local md_path = sh.log_path()
+assert_eq(md_path, log_repo .. "/.log/super-harness.md", "log_path resolves to <repo>/.log/super-harness.md")
+assert_eq(vim.fn.filereadable(md_path), 1, "markdown log file created on disk")
+local md_content = table.concat(vim.fn.readfile(md_path), "\n")
+assert_true(md_content:find("# SuperHarness Debug Log", 1, true) ~= nil, "markdown log includes H1 header")
+assert_true(md_content:find("**[TRACE]** `ref_file` — Captured `[demo.lua]`", 1, true) ~= nil, "markdown log records formatted trace bullet")
+assert_true(md_content:find("```lua", 1, true) ~= nil, "markdown log formats structured table details in fenced lua block")
+
+local exclude_file = log_repo .. "/.git/info/exclude"
+assert_eq(vim.fn.filereadable(exclude_file), 1, "auto-created .git/info/exclude for .log/")
+local exclude_content = table.concat(vim.fn.readfile(exclude_file), "\n")
+assert_true(exclude_content:find(".log/", 1, true) ~= nil, ".git/info/exclude contains .log/")
+
+vim.cmd("SuperHarness log clear")
+local cleared_md = table.concat(vim.fn.readfile(md_path), "\n")
+assert_true(cleared_md:find("# SuperHarness Debug Log", 1, true) ~= nil, "clear preserves markdown header")
+assert_true(cleared_md:find("Captured `[demo.lua]`", 1, true) == nil, "clear removes previous entries")
+
+vim.cmd("SuperHarness log off")
+assert_eq(log_mod.file_log.enabled, false, ":SuperHarness log off disables markdown file logging")
+log_mod.configure_file_log({ root = "" })
+vim.fn.delete(log_repo, "rf")
+
 -- Hot-reload test
 local reloaded = sh.reload()
 assert_true(reloaded._initialized == true, ":SuperHarnessReload re-initialized cleanly")
