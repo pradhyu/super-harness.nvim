@@ -9,7 +9,7 @@
 
 ### 1.1 The Shift: From API Copilots to Autonomous CLI Agents
 The state of the art in AI-assisted software engineering has rapidly evolved from single-completion copilot plugins (e.g., inline autocompletion or static chat windows via OpenAI/Anthropic APIs) to **autonomous CLI agents** such as:
-- **Google Antigravity (`agy`)**: Multi-agent swarms, background workflows, subagents, and native tool execution.
+- **Google Antigravity (`agy`)**: Multi-agent swarms, background workflows, subagents, and native tool executior.
 - **Anthropic Claude Code (`claude`)**: Interactive terminal-based agent with bash execution, file editing, and auto-compaction.
 - **Aider (`aider`)**: Git-native pair-programming agent with repository map indexing.
 - **Goose / OpenHands / Codex CLI**: Extensible agentic harnesses with MCP (Model Context Protocol) toolchains.
@@ -37,17 +37,17 @@ Neovim users currently face an uncomfortable choice:
 
 ## 2. Comparative Analysis: What Exists vs. What We Are Building
 
-| Feature / Dimension            | Raw `:terminal` / `toggleterm`              | `claude-code.nvim` (early forks)  | `avante.nvim` / `codecompanion`       | `aider.nvim`                | **`super-harness.nvim` (Our Vision)**                                                                         |
-| :----------------------------- | :------------------------------------------ | :-------------------------------- | :------------------------------------ | :-------------------------- | :------------------------------------------------------------------------------------------------------------ |
-| **Agent Paradigm**             | Shell command                               | Hardcoded to `claude`             | Direct LLM API / HTTP (not CLI agent) | Hardcoded to `aider`        | **Universal Adapter System** (Antigravity, Claude Code, Aider, Goose, Custom)                                 |
-| **Terminal Key Ergonomics**    | Breaks on `<Esc>` / insert mode clashes     | Basic `<C-\><C-N>` escape         | N/A (Custom buffer UI)                | Manual terminal switching   | **Modal-Aware Smart Escape & Passthrough Layer**                                                              |
-| **Context Injection**          | None (manual paste)                         | Selected text sent via `chansend` | Custom API prompt formatting          | Basic `/add` file injection | **Multi-Dimension Context Engine** (Treesitter node, LSP diagnostics, Git diff, `@file:range`, quickfix) |
-| **File Collision Shield**      | None (`File changed on disk` alert dialogs) | None / rudimentary `checktime`    | N/A (controls buffer directly)        | Rudimentary auto-reload     | **Active Buffer Sync Shield** (pre-prompt auto-save, libuv file-watchers, zero-dialog safe hot-reload)   |
-| **Diff & Review Experience**   | Read terminal text                          | None (rely on git in CLI)         | Split buffer diff                     | None                        | **Native Review Engine** (Hunk inspector, 3-way diffsplit, quickfix change-list, virtual-text diffs)          |
+| Feature / Dimension            | Raw `:terminal` / `toggleterm`              | `claude-code.nvim` (early forks)  | `avante.nvim` / `codecompanion`       | `aider.nvim`                | **`super-harness.nvim` (Our Vision)**                                                                                                                                                                                          |
+| :----------------------------- | :------------------------------------------ | :-------------------------------- | :------------------------------------ | :-------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Agent Paradigm**             | Shell command                               | Hardcoded to `claude`             | Direct LLM API / HTTP (not CLI agent) | Hardcoded to `aider`        | **Universal Adapter System** (Antigravity, Claude Code, Aider, Goose, Custom)                                                                                                                                                  |
+| **Terminal Key Ergonomics**    | Breaks on `<Esc>` / insert mode clashes     | Basic `<C-\><C-N>` escape         | N/A (Custom buffer UI)                | Manual terminal switching   | **Modal-Aware Smart Escape & Passthrough Layer**                                                                                                                                                                               |
+| **Context Injection**          | None (manual paste)                         | Selected text sent via `chansend` | Custom API prompt formatting          | Basic `/add` file injection | **Multi-Dimension Context Engine** (Treesitter node, LSP diagnostics, Git diff, `@file:range`, quickfix)                                                                                                                       |
+| **File Collision Shield**      | None (`File changed on disk` alert dialogs) | None / rudimentary `checktime`    | N/A (controls buffer directly)        | Rudimentary auto-reload     | **Active Buffer Sync Shield** (pre-prompt auto-save, libuv file-watchers, zero-dialog safe hot-reload)                                                                                                                         |
+| **Diff & Review Experience**   | Read terminal text                          | None (rely on git in CLI)         | Split buffer diff                     | None                        | **Native Review Engine** (Hunk inspector, 3-way diffsplit, quickfix change-list, virtual-text diffs)                                                                                                                           |
 | **Bidirectional RPC Synergy**  | None                                        | WebSocket lockfile only           | Custom Lua functions                  | None                        | **Triple Protocol Stack**: Pure-LuaJIT IDE WebSocket Server (`~/.claude/ide/*.lock` + `selection_changed` + `openDiff`), Zero-Latency Lifecycle Hooks (`bin/super-harness-hook`), and Bundled `nvim-cli` + `nvim-mcp` LSP RPC |
-| **Multi-Session & Swarms**     | Unmanaged terminal buffers                  | Single session                    | Single active thread                  | Single session              | **Named Multi-Session Manager** (e.g., Background Reviewer, Active Feature Builder, Quick Ask)                |
-| **Statusline & UI Feedback**   | Static terminal status                      | Minimal                           | Spinners on floating window           | None                        | **Live Agent State Detection** (Idle, Thinking, Executing, Awaiting Approval, Errored)                        |
-| **Detached / Daemon Sessions** | Lost if Neovim closes                       | Lost                              | Lost                                  | Lost                        | **Pluggable Session Backends** (Built-in Neovim PTY, Tmux, Zellij, or LibUV daemon)                           |
+| **Multi-Session & Swarms**     | Unmanaged terminal buffers                  | Single session                    | Single active thread                  | Single session              | **Named Multi-Session Manager** (e.g., Background Reviewer, Active Feature Builder, Quick Ask)                                                                                                                                 |
+| **Statusline & UI Feedback**   | Static terminal status                      | Minimal                           | Spinners on floating window           | None                        | **Live Agent State Detection** (Idle, Thinking, Executing, Awaiting Approval, Errored)                                                                                                                                         |
+| **Detached / Daemon Sessions** | Lost if Neovim closes                       | Lost                              | Lost                                  | Lost                        | **Pluggable Session Backends** (Built-in Neovim PTY, Tmux, Zellij, or LibUV daemon)                                                                                                                                            |
 
 ---
 
@@ -331,7 +331,7 @@ require("super_harness").setup({
   sync = {
     auto_save_on_send = true,      -- Flush modified buffers before prompt sent
     silent_autoread = true,        -- Reload unchanged buffers silently on agent disk edits
-    conflict_action = "diff",      -- "diff" | "ask" | "keep_buffer" when unsaved collision occurs
+    conflict_action = "diff",      -- "diff" | "ask" | "keep_buffer" when unsaved collision occurr
   },
 
   -- Adapter configurations (override or extend)
