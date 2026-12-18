@@ -570,6 +570,299 @@ vim.fn.delete(edit_tmp)
 backends.kill(qe_sess.id)
 sh.config.options.keymaps.quick_edit = orig_qe
 
+-- Originating source file [filename] reference badge, terminal keymaps, and Prompt Composer auto-attach
+local ref_dir = vim.fn.tempname() .. "_ref_test"
+vim.fn.mkdir(ref_dir, "p")
+local ref_file_a = ref_dir .. "/alpha_module.lua"
+local ref_file_b = ref_dir .. "/beta_module.lua"
+vim.fn.writefile({ "local M = {}", "return M" }, ref_file_a)
+vim.fn.writefile({ "local B = {}", "return B" }, ref_file_b)
+
+sh.clear_ref_file()
+vim.cmd("edit " .. vim.fn.fnameescape(ref_file_a))
+local ref_sess = backends.spawn("mock_cli", { layout = "float", name = "ref_test" })
+assert_true(ref_sess ~= nil and window.is_visible(ref_sess), "spawned ref_test from alpha_module.lua")
+
+local tracked_ref = sh.get_ref_file()
+assert_true(tracked_ref ~= nil, "captured originating file reference")
+assert_eq(tracked_ref.filename, "alpha_module.lua", "tracked ref filename is alpha_module.lua")
+assert_true(tracked_ref.enabled == true, "tracked ref starts enabled")
+
+-- Floating window title & footer display [alpha_module.lua]
+local function title_to_str(t)
+  if type(t) == "string" then
+    return t
+  end
+  if type(t) == "table" then
+    local parts = {}
+    for _, chunk in ipairs(t) do
+      table.insert(parts, type(chunk) == "table" and tostring(chunk[1] or "") or tostring(chunk or ""))
+    end
+    return table.concat(parts, "")
+  end
+  return ""
+end
+
+local ref_win_cfg = vim.api.nvim_win_get_config(ref_sess.winid)
+assert_true(title_to_str(ref_win_cfg.title):find("[alpha_module.lua]", 1, true) ~= nil, "float title displays [alpha_module.lua] badge")
+assert_true(title_to_str(ref_win_cfg.footer):find("[alpha_module.lua]", 1, true) ~= nil, "float footer displays [alpha_module.lua] badge")
+
+-- Zoomed float falls back to winbar badge; unzoom restores float title/footer
+backends.zoom(ref_sess.id)
+assert_true(vim.wo[ref_sess.winid].winbar:find("[alpha_module.lua]", 1, true) ~= nil, "zoomed float displays [alpha_module.lua] in winbar")
+backends.zoom(ref_sess.id)
+assert_eq(vim.wo[ref_sess.winid].winbar, "", "unzoomed float clears winbar")
+
+-- Docked drawer layout displays [alpha_module.lua] in winbar
+sh.set_layout("drawer", ref_sess.id)
+assert_true(vim.wo[ref_sess.winid].winbar:find("[alpha_module.lua]", 1, true) ~= nil, "drawer winbar displays [alpha_module.lua] badge")
+
+-- Terminal keymaps <M-r> (insert_ref) and <M-t> (toggle_ref) bound in terminal & normal modes
+local has_ins_t, has_tog_t, has_ins_n, has_tog_n = false, false, false, false
+for _, m in ipairs(vim.api.nvim_buf_get_keymap(ref_sess.bufnr, "t")) do
+  if m.lhs and m.lhs:lower() == "<m-r>" then has_ins_t = true end
+  if m.lhs and m.lhs:lower() == "<m-t>" then has_tog_t = true end
+end
+for _, m in ipairs(vim.api.nvim_buf_get_keymap(ref_sess.bufnr, "n")) do
+  if m.lhs and m.lhs:lower() == "<m-r>" then has_ins_n = true end
+  if m.lhs and m.lhs:lower() == "<m-t>" then has_tog_n = true end
+end
+assert_true(has_ins_t and has_ins_n, "<M-r> insert_ref keymap bound in terminal & normal modes")
+assert_true(has_tog_t and has_tog_n, "<M-t> toggle_ref keymap bound in terminal & normal modes")
+
+-- insert_ref_file sends adapter-formatted @rel_path without submitting
+local orig_be_send = backends.send
+local captured_ref_sends = {}
+backends.send = function(text, opts)
+  table.insert(captured_ref_sends, { text = text, opts = opts })
+  return true, nil
+end
+local ok_ins = sh.insert_ref_file(ref_sess.id)
+assert_true(ok_ins, "insert_ref_file succeeded")
+assert_eq(#captured_ref_sends, 1, "insert_ref_file called backends.send once")
+assert_eq(captured_ref_sends[1].text, "@" .. tracked_ref.rel_path, "insert_ref_file formatted ref using adapter @path style")
+assert_eq(captured_ref_sends[1].opts.submit, false, "insert_ref_file does not auto-submit")
+
+-- Toggle ref off updates winbar to (off) and disables active ref
+sh.toggle_ref_file()
+assert_eq(sh.get_ref_file(), nil, "get_ref_file returns nil when disabled")
+assert_true(vim.wo[ref_sess.winid].winbar:find("[alpha_module.lua (off)]", 1, true) ~= nil, "drawer winbar shows (off) when toggled off")
+
+-- Switching to a different code file updates and re-enables the reference badge automatically
+vim.cmd("wincmd h")
+vim.cmd("edit " .. vim.fn.fnameescape(ref_file_b))
+local tracked_b = sh.get_ref_file()
+assert_true(tracked_b ~= nil and tracked_b.filename == "beta_module.lua" and tracked_b.enabled == true, "switching to beta_module.lua updated and re-enabled ref")
+assert_true(vim.wo[ref_sess.winid].winbar:find("[beta_module.lua]", 1, true) ~= nil, "visible harness winbar refreshed to [beta_module.lua]")
+
+-- Prompt Composer shows [beta_module.lua] badge and auto-attaches @rel_path on submit
+input.clear_draft()
+input.open()
+assert_true(input._win ~= nil and vim.api.nvim_win_is_valid(input._win), "Prompt Composer opened with active ref")
+local pc_cfg = vim.api.nvim_win_get_config(input._win)
+assert_true(title_to_str(pc_cfg.title):find("[beta_module.lua]", 1, true) ~= nil, "Prompt Composer float title shows [beta_module.lua]")
+assert_true(vim.wo[input._win].winbar:find("[beta_module.lua]", 1, true) ~= nil, "Prompt Composer winbar shows [beta_module.lua]")
+
+vim.api.nvim_buf_set_lines(input._buf, 0, -1, false, { "Explain what this module does" })
+captured_ref_sends = {}
+vim.cmd("Send")
+assert_eq(#captured_ref_sends, 1, "Prompt Composer :Send dispatched once")
+assert_eq(
+  captured_ref_sends[1].text,
+  "@" .. tracked_b.rel_path .. "\n\nExplain what this module does",
+  "Prompt Composer auto-prepended adapter @rel_path reference"
+)
+
+-- Prompt Composer respects adapter-specific ref formatting (e.g. aider /add) and avoids duplicates & slash commands
+local aider_ref = input.apply_ref_file("Fix bugs", "Fix bugs", { adapter = adapters.get("aider"), ref = tracked_b })
+assert_eq(aider_ref, "/add " .. tracked_b.rel_path .. "\n\nFix bugs", "apply_ref_file formats using aider /add style")
+local slash_no_ref = input.apply_ref_file("/compact", "/compact", { adapter = adapters.get("claude"), ref = tracked_b })
+assert_eq(slash_no_ref, "/compact", "apply_ref_file does not prepend ref to /slash commands")
+local dedup_ref = input.apply_ref_file("Check @" .. tracked_b.rel_path, "Check @file", { adapter = adapters.get("claude"), ref = tracked_b })
+assert_eq(dedup_ref, "Check @" .. tracked_b.rel_path, "apply_ref_file does not duplicate already-referenced path")
+
+-- :NoRef in Prompt Composer detaches ref before sending
+input.open()
+vim.cmd("NoRef")
+assert_true(vim.wo[input._win].winbar:find("[beta_module.lua (off)]", 1, true) ~= nil, ":NoRef updates Prompt Composer winbar to (off)")
+vim.api.nvim_buf_set_lines(input._buf, 0, -1, false, { "General question without file ref" })
+captured_ref_sends = {}
+vim.cmd("Send")
+assert_eq(captured_ref_sends[1].text, "General question without file ref", ":NoRef sends prompt without prepending file ref")
+
+-- :SuperHarness ref clear clears badge completely
+vim.cmd("SuperHarness ref clear")
+assert_eq(sh.get_ref_file({ include_disabled = true }), nil, ":SuperHarness ref clear cleared ref")
+assert_eq(vim.wo[ref_sess.winid].winbar, "", "clearing ref cleared harness winbar")
+
+backends.send = orig_be_send
+backends.kill(ref_sess.id)
+vim.fn.delete(ref_dir, "rf")
+
+-- Native file edit diff approval (auto-open in non-auto mode, quick accept/deny/always shortcuts, MCP open_diff)
+local edit_diff = require("super_harness.ui.edit_diff")
+local ed_dir = vim.fn.tempname() .. "_ed_test"
+vim.fn.mkdir(ed_dir, "p")
+local calc_file = ed_dir .. "/calc.lua"
+vim.fn.writefile({
+  "local M = {}",
+  "function M.add(a, b)",
+  "  return a + b",
+  "end",
+  "return M",
+}, calc_file)
+
+-- 1. Parse numbered TUI edit diff (Claude Code / Antigravity style)
+local numbered_edit_screen = table.concat({
+  "⏺ Update(" .. calc_file .. ")",
+  "  1   local M = {}",
+  "  2   function M.add(a, b)",
+  "  3 -   return a + b",
+  "  3 +   return (a or 0) + (b or 0)",
+  "  4   end",
+  "",
+  "Do you want to make this edit to calc.lua?",
+  "  ❯ 1. Yes",
+  "    2. Yes, allow all edits during this session",
+  "    3. No",
+  "  ↑/↓ navigate · Enter to select · Esc to cancel",
+}, "\n")
+local parsed_ed_prompt = approval.parse_prompt(numbered_edit_screen)
+assert_true(parsed_ed_prompt.is_interactive, "numbered edit prompt is interactive")
+local parsed_ed_info = edit_diff.parse_tui_edit(numbered_edit_screen, ed_dir, parsed_ed_prompt)
+assert_true(parsed_ed_info ~= nil, "parse_tui_edit detected numbered edit diff")
+assert_eq(parsed_ed_info.filename, "calc.lua", "edit_diff detected calc.lua")
+assert_eq(parsed_ed_info.proposed_lines[3], "  return (a or 0) + (b or 0)", "edit_diff reconstructed proposed line 3 accurately")
+assert_eq(parsed_ed_info.accept_idx, 1, "classified accept_idx = 1")
+assert_eq(parsed_ed_info.always_idx, 2, "classified always_idx = 2")
+assert_eq(parsed_ed_info.deny_idx, 3, "classified deny_idx = 3")
+
+-- 2. Parse unified diff (@@ -a,b +c,d @@)
+local unified_edit_screen = table.concat({
+  "Edit(" .. calc_file .. ")",
+  "--- a/" .. calc_file,
+  "+++ b/" .. calc_file,
+  "@@ -1,5 +1,5 @@",
+  " local M = {}",
+  " function M.add(a, b)",
+  "-  return a + b",
+  "+  return a + b + 1",
+  " end",
+  "Allow edit to calc.lua? (y/n)",
+}, "\n")
+local parsed_uni_prompt = approval.parse_prompt(unified_edit_screen)
+local parsed_uni_info = edit_diff.parse_tui_edit(unified_edit_screen, ed_dir, parsed_uni_prompt)
+assert_true(parsed_uni_info ~= nil, "parse_tui_edit detected unified diff")
+assert_eq(parsed_uni_info.proposed_lines[3], "  return a + b + 1", "unified diff reconstructed line 3")
+
+-- 3. Non-file-edit prompt (bash command) must NOT open file edit diff
+local bash_prompt = approval.parse_prompt(table.concat({
+  "Run `git push` outside sandbox?",
+  "  ❯ Allow once",
+  "    Always allow `git push`",
+  "    Deny",
+  "  ↑/↓ navigate · Enter to select · Esc to cancel",
+}, "\n"))
+assert_eq(edit_diff.parse_tui_edit("Run `git push` outside sandbox?\n  ❯ Allow once\n    Deny\n  Enter to select", ed_dir, bash_prompt), nil, "bash command approval does not trigger file edit diff")
+
+-- 4. Quick accept / always / deny dispatch exact PTY actions & close diff tab cleanly
+local dispatched_actions = {}
+local mock_ed_sess = {
+  id = "claude#ed1",
+  adapter = adapters.get("claude"),
+  backend = "nvim_term",
+  bufnr = vim.api.nvim_create_buf(false, true),
+  winid = nil,
+  job_id = nil,
+  cwd = ed_dir,
+  state = "awaiting_input",
+}
+
+local act_acc = edit_diff.open_from_tui(mock_ed_sess, parsed_ed_prompt, parsed_ed_info, {
+  on_submit = function(action, steps)
+    table.insert(dispatched_actions, { action = action, steps = steps })
+  end,
+})
+assert_true(act_acc ~= nil and edit_diff.is_open(), "open_from_tui opened side-by-side edit diff")
+assert_true(vim.wo[act_acc.left_win].diff and vim.wo[act_acc.right_win].diff, "both panes are in native diff mode")
+assert_true(vim.wo[act_acc.right_win].winbar:find("PROPOSED [calc.lua]", 1, true) ~= nil, "right winbar displays PROPOSED [calc.lua]")
+assert_eq(vim.bo[act_acc.right_buf].modifiable, false, "TUI approval diff right pane is read-only")
+assert_true(sh.accept_diff(), "global sh.accept_diff() accepted open edit diff")
+assert_true(not edit_diff.is_open(), "accept_diff closed edit diff cleanly")
+assert_eq(dispatched_actions[1].action.idx, 1, "accept_diff dispatched accept_idx (1)")
+
+-- Always allow (option 2)
+mock_ed_sess.state = "awaiting_input"
+mock_ed_sess._last_prompt_sig = nil
+edit_diff.open_from_tui(mock_ed_sess, parsed_ed_prompt, parsed_ed_info, {
+  on_submit = function(action, steps)
+    table.insert(dispatched_actions, { action = action, steps = steps })
+  end,
+})
+assert_true(sh.accept_diff_always(), "accept_diff_always succeeded")
+assert_eq(dispatched_actions[2].action.idx, 2, "accept_diff_always dispatched always_idx (2)")
+
+-- Deny (option 3)
+mock_ed_sess.state = "awaiting_input"
+mock_ed_sess._last_prompt_sig = nil
+edit_diff.open_from_tui(mock_ed_sess, parsed_ed_prompt, parsed_ed_info, {
+  on_submit = function(action, steps)
+    table.insert(dispatched_actions, { action = action, steps = steps })
+  end,
+})
+assert_true(sh.deny_diff(), "global sh.deny_diff() denied open edit diff")
+assert_true(not edit_diff.is_open(), "deny_diff closed edit diff cleanly")
+assert_eq(dispatched_actions[3].action.idx, 3, "deny_diff dispatched deny_idx (3)")
+
+-- 5. Auto-open native edit diff directly from rendered PTY screen (_check_rendered_screen)
+vim.api.nvim_buf_set_lines(mock_ed_sess.bufnr, 0, -1, false, vim.split(numbered_edit_screen, "\n", { plain = true }))
+mock_ed_sess.state = "thinking"
+mock_ed_sess._last_prompt_sig = nil
+nvim_term._check_rendered_screen(mock_ed_sess)
+assert_eq(mock_ed_sess.state, "awaiting_input", "PTY detected awaiting_input on edit prompt")
+assert_true(edit_diff.is_open(), "PTY auto-opened native side-by-side edit diff for file edit approval")
+-- Clearing the prompt in PTY auto-closes the native edit diff
+vim.api.nvim_buf_set_lines(mock_ed_sess.bufnr, 0, -1, false, { "Edit applied successfully.", "Done." })
+nvim_term._check_rendered_screen(mock_ed_sess)
+assert_true(not edit_diff.is_open(), "clearing edit prompt in PTY auto-closed edit diff")
+pcall(vim.api.nvim_buf_delete, mock_ed_sess.bufnr, { force = true })
+
+-- 6. MCP open_diff / poll_diff / user-edited accept / deny via harness_neovim.api
+local mcp_open = sh.cli.api.open_diff(calc_file, "local M = {}\nreturn 42", { tab_name = "calc.lua" })
+assert_true(mcp_open.success == true and mcp_open.diff_id ~= nil, "MCP open_diff opened interactive diff")
+assert_true(edit_diff.is_open(), "MCP diff is visible")
+local mcp_act = edit_diff.get_active()
+assert_eq(vim.bo[mcp_act.right_buf].modifiable, true, "MCP diff right pane is editable")
+local pending_poll = sh.cli.api.poll_diff(mcp_open.diff_id)
+assert_eq(pending_poll.resolved, false, "poll_diff reports unresolved while waiting")
+vim.api.nvim_buf_set_lines(mcp_act.right_buf, 0, -1, false, { "local M = {}", "return 99" })
+vim.cmd("SuperHarness diff-accept")
+local accepted_poll = sh.cli.api.poll_diff(mcp_open.diff_id)
+assert_eq(accepted_poll.resolved, true, "poll_diff resolved after :SuperHarness diff-accept")
+assert_eq(accepted_poll.accepted, true, "poll_diff accepted = true")
+assert_eq(accepted_poll.contents, "local M = {}\nreturn 99", "MCP accept returned user-edited contents")
+
+local mcp_open2 = sh.cli.api.open_diff(calc_file, "bad edit")
+vim.cmd("SuperHarness diff-deny")
+local denied_poll = sh.cli.api.poll_diff(mcp_open2.diff_id)
+assert_eq(denied_poll.resolved, true, "poll_diff resolved after :SuperHarness diff-deny")
+assert_eq(denied_poll.accepted, false, "poll_diff accepted = false on deny")
+assert_eq(denied_poll.decision, "deny", "poll_diff decision = deny")
+
+-- 7. Compact approval popup fallback works with global sh.accept_diff()
+local ap_quick_called = nil
+approval.open(nil, {
+  text = numbered_edit_screen,
+  on_submit = function(action)
+    ap_quick_called = action
+  end,
+})
+assert_true(approval.is_open() and approval._edit_info ~= nil, "compact approval popup detected edit_info for [d] Diff")
+assert_true(sh.accept_diff(), "global sh.accept_diff() approved open compact approval popup")
+assert_true(ap_quick_called ~= nil and ap_quick_called.idx == 1, "approval popup quick-accept picked accept_idx = 1")
+
+vim.fn.delete(ed_dir, "rf")
+
 -- Hot-reload test
 local reloaded = sh.reload()
 assert_true(reloaded._initialized == true, ":SuperHarnessReload re-initialized cleanly")

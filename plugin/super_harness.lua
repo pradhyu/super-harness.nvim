@@ -34,6 +34,7 @@ local SUBCOMMANDS = {
   "verify-loop",
   "verify-stop",
   "tray",
+  "ref",
   "review",
   "rewind",
   "checkpoints",
@@ -42,6 +43,9 @@ local SUBCOMMANDS = {
   "accept-hunk",
   "revert-hunk",
   "preview-hunk",
+  "diff-accept",
+  "diff-deny",
+  "diff-open",
   "changes",
   "quickfix",
   "comment",
@@ -171,6 +175,35 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     else
       sh.hud("tray")
     end
+  elseif sub == "ref" then
+    local act = (fargs[2] or "show"):lower()
+    if act == "insert" then
+      sh.insert_ref_file()
+    elseif act == "toggle" then
+      local ref = sh.toggle_ref_file()
+      if ref then
+        log.info(ref.enabled and string.format("Reference file enabled: [%s] (%s)", ref.filename, ref.rel_path) or string.format("Reference file disabled: [%s]", ref.filename))
+      else
+        log.info("No originating file reference available.")
+      end
+    elseif act == "clear" or act == "off" then
+      sh.clear_ref_file()
+      log.info("Originating file reference cleared.")
+    elseif act == "set" then
+      local ref = sh.set_ref_file(fargs[3])
+      if ref then
+        log.info(string.format("Reference file set: [%s] (%s)", ref.filename, ref.rel_path))
+      else
+        log.info("No code file available to set as reference.")
+      end
+    else
+      local ref = sh.get_ref_file({ include_disabled = true })
+      if ref then
+        log.info(string.format("Reference file: [%s] (%s) [%s]", ref.filename, ref.rel_path, ref.enabled ~= false and "active" or "off"))
+      else
+        log.info("No originating file reference tracked.")
+      end
+    end
   elseif sub == "review" then
     sh.review()
   elseif sub == "rewind" then
@@ -194,6 +227,17 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.revert_hunk()
   elseif sub == "preview-hunk" then
     sh.preview_hunk()
+  elseif sub == "diff-accept" then
+    local mode_arg = fargs[2] and fargs[2]:lower() or nil
+    if mode_arg == "always" or mode_arg == "all" then
+      sh.accept_diff_always()
+    else
+      sh.accept_diff()
+    end
+  elseif sub == "diff-deny" then
+    sh.deny_diff()
+  elseif sub == "diff-open" then
+    sh.open_edit_diff(fargs[2])
   elseif sub == "changes" then
     local act = fargs[2] and fargs[2]:lower() or "toggle"
     if act == "on" or act == "enable" then
@@ -258,9 +302,11 @@ vim.api.nvim_create_user_command("SuperHarness", function(opts)
     sh.reload()
   elseif sub == "status" then
     local active = sh.state.get_active()
+    local ref = sh.get_ref_file({ include_disabled = true })
     local installed = vim.tbl_map(function(a) return a.name end, adapters.detect_installed())
     log.info(table.concat({
       "Active Session: " .. (active and (active.id .. " [" .. active.state .. "/" .. active.backend .. "]") or "none"),
+      "Reference File: " .. (ref and string.format("[%s] (%s)%s", ref.filename, ref.rel_path, ref.enabled == false and " [off]" or "") or "none"),
       "Total Sessions: " .. tostring(#sh.state.list()),
       "Installed Agents: " .. (#installed > 0 and table.concat(installed, ", ") or "none"),
       "Context Tray: " .. tostring(#sh.context.tray_list()) .. " item(s) (~" .. log.format_tokens(sh.context.tray_tokens()) .. " tok)",
@@ -309,6 +355,8 @@ end, {
       return { "sessions", "tray", "review" }
     elseif sub == "tray" then
       return { "show", "add", "clear", "send" }
+    elseif sub == "ref" then
+      return { "show", "insert", "toggle", "clear", "set" }
     elseif sub == "kill" then
       local ids = vim.tbl_map(function(s) return s.id end, sh.state.list())
       table.insert(ids, "all")

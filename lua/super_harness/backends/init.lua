@@ -42,8 +42,12 @@ function M.spawn(adapter_name, opts)
 
   -- Track current code window before opening harness
   local cur_win = vim.api.nvim_get_current_win()
-  if log.is_code_buffer(vim.api.nvim_win_get_buf(cur_win)) then
+  local cur_buf = vim.api.nvim_win_get_buf(cur_win)
+  if log.is_code_buffer(cur_buf) then
     state.last_code_win = cur_win
+    sync.capture_ref_file(cur_buf, { preserve_disabled = true })
+  elseif not state.get_ref_file({ include_disabled = true }) then
+    sync.capture_ref_file(nil, { preserve_disabled = true })
   end
 
   local cwd = opts.cwd
@@ -110,8 +114,12 @@ function M.show(id, layout, opts)
   end
 
   local cur_win = vim.api.nvim_get_current_win()
-  if log.is_code_buffer(vim.api.nvim_win_get_buf(cur_win)) then
+  local cur_buf = vim.api.nvim_win_get_buf(cur_win)
+  if log.is_code_buffer(cur_buf) then
     state.last_code_win = cur_win
+    sync.capture_ref_file(cur_buf, { preserve_disabled = true })
+  elseif not state.get_ref_file({ include_disabled = true }) then
+    sync.capture_ref_file(nil, { preserve_disabled = true })
   end
 
   local norm_layout, norm_pos = M.normalize_layout(layout, opts.drawer_position)
@@ -120,7 +128,7 @@ function M.show(id, layout, opts)
   local target_layout = norm_layout or (sess.layout ~= "background" and sess.layout) or config.options.ui.layout or "drawer"
   local target_pos = norm_pos or prev_pos
 
-  local title = string.format("%s %s (%s)", sess.adapter.icon or "󰚩", sess.adapter.label, sess.id)
+  local title = window.build_title(sess)
   if window.is_visible(sess) then
     local layout_changed = norm_layout ~= nil and norm_layout ~= prev_layout
     local pos_changed = norm_pos ~= nil and target_layout == "drawer" and norm_pos ~= prev_pos
@@ -144,6 +152,7 @@ function M.show(id, layout, opts)
     end
     sess.winid = window.open(sess.bufnr, target_layout, title, { drawer_position = target_pos })
   end
+  window.update_chrome(sess)
 
   if config.options.ui.nvim_prompt and sess.state ~= "exited" then
     local ok_in, input_ui = pcall(require, "super_harness.ui.input")

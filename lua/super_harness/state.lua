@@ -33,6 +33,8 @@ M._counters = {}
 M.last_code_win = nil
 ---@type { bufnr: integer, start_line: integer, end_line: integer, time_ms: integer, consumed: boolean }|nil
 M.pending_selection = nil
+---@type { bufnr: integer|nil, path: string, rel_path: string, filename: string, enabled: boolean }|nil
+M.ref_file = nil
 
 local uv = vim.uv or vim.loop
 
@@ -56,6 +58,61 @@ end
 --- Clear any pending visual selection
 function M.clear_pending_selection()
   M.pending_selection = nil
+end
+
+--- Set or clear the originating source file reference ([filename]) for the harness window
+---@param ref { bufnr?: integer, path?: string, rel_path?: string, filename?: string, enabled?: boolean }|nil
+---@return { bufnr: integer|nil, path: string, rel_path: string, filename: string, enabled: boolean }|nil
+function M.set_ref_file(ref)
+  if not ref or (not ref.path and not ref.rel_path) then
+    M.ref_file = nil
+    return nil
+  end
+  local path = ref.path or ref.rel_path
+  local rel_path = ref.rel_path or ref.path
+  local filename = ref.filename
+  if not filename or filename == "" then
+    filename = vim.fn.fnamemodify(path, ":t")
+    if filename == "" then
+      filename = rel_path
+    end
+  end
+  M.ref_file = {
+    bufnr = ref.bufnr,
+    path = path,
+    rel_path = rel_path,
+    filename = filename,
+    enabled = ref.enabled ~= false,
+  }
+  return M.ref_file
+end
+
+--- Get the active originating source file reference
+---@param opts? { include_disabled?: boolean }
+---@return { bufnr: integer|nil, path: string, rel_path: string, filename: string, enabled: boolean }|nil
+function M.get_ref_file(opts)
+  if not M.ref_file then
+    return nil
+  end
+  if not (opts and opts.include_disabled) and M.ref_file.enabled == false then
+    return nil
+  end
+  return M.ref_file
+end
+
+--- Toggle the originating source file reference enabled/disabled state
+---@return { bufnr: integer|nil, path: string, rel_path: string, filename: string, enabled: boolean }|nil
+function M.toggle_ref_file()
+  if not M.ref_file then
+    return nil
+  end
+  M.ref_file.enabled = not (M.ref_file.enabled ~= false)
+  return M.ref_file
+end
+
+--- Clear the originating source file reference
+function M.clear_ref_file()
+  M.ref_file = nil
 end
 
 --- Consume the pending visual selection once if still fresh and valid
@@ -168,6 +225,7 @@ function M.reset()
   M.active_id = nil
   M._counters = {}
   M.pending_selection = nil
+  M.ref_file = nil
 end
 
 return M

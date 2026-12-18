@@ -66,8 +66,12 @@ function M.open_session(sess, opts)
   state.set_active(sess.id)
 
   local cur_win = vim.api.nvim_get_current_win()
-  if log.is_code_buffer(vim.api.nvim_win_get_buf(cur_win)) then
+  local cur_buf = vim.api.nvim_win_get_buf(cur_win)
+  if log.is_code_buffer(cur_buf) then
     state.last_code_win = cur_win
+    sync.capture_ref_file(cur_buf, { preserve_disabled = true })
+  elseif not state.get_ref_file({ include_disabled = true }) then
+    sync.capture_ref_file(nil, { preserve_disabled = true })
   end
 
   if window.is_visible(sess) then
@@ -81,10 +85,10 @@ function M.open_session(sess, opts)
         sess.drawer_position = target_pos
       end
     end
-    local prefix = opts.title_prefix or ""
-    local title = string.format("%s%s %s (%s)", prefix, sess.adapter.icon or "󰚩", sess.adapter.label, sess.id)
+    local title = window.build_title(sess, opts.title_prefix)
     sess.winid = window.open(sess.bufnr, target_layout, title, { drawer_position = target_pos })
   end
+  window.update_chrome(sess, { title_prefix = opts.title_prefix })
 
   if sess.winid and vim.api.nvim_win_is_valid(sess.winid) and sess.state ~= "exited" then
     if opts.enter_insert or config.options.ui.auto_insert then
@@ -94,10 +98,59 @@ function M.open_session(sess, opts)
   return sess.winid ~= nil and vim.api.nvim_win_is_valid(sess.winid)
 end
 
---- Open the configured attention UI (native Neovim popup or raw terminal modal)
+--- Try opening the native side-by-side edit diff when a session is awaiting file-edit approval
+---@param sess SuperHarnessSession
+---@param parsed? table
+---@param full_tail? string
+---@return boolean opened
+function M._try_open_edit_diff(sess, parsed, full_tail)
+  local ed_cfg = (config.options.review and config.options.review.edit_diff) or {}
+  if ed_cfg.enabled == false or ed_cfg.auto_open == false then
+    return false
+  end
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  if not ok_ed or not edit_diff.parse_tui_edit then
+    return false
+  end
+  if edit_diff.is_open() then
+    local act = edit_diff.get_active()
+    if act and act.sess == sess and parsed and parsed.sig and act.prompt and act.prompt.sig == parsed.sig then
+      return true
+    end
+  end
+
+  local tail = full_tail or M._get_rendered_tail(sess, 64)
+  if tail == "" then
+    return false
+  end
+  local prompt = parsed
+  if not prompt then
+    local ok_ap, approval = pcall(require, "super_harness.ui.approval")
+    if ok_ap and approval.parse_prompt then
+      prompt = approval.parse_prompt(tail)
+    end
+  end
+  if not prompt or not prompt.is_interactive then
+    return false
+  end
+  if prompt.sig and sess._last_prompt_sig == prompt.sig then
+    return false
+  end
+  local edit_info = edit_diff.parse_tui_edit(tail, sess.cwd, prompt)
+  if not edit_info then
+    return false
+  end
+  local act = edit_diff.open_from_tui(sess, prompt, edit_info)
+  return act ~= nil
+end
+
+--- Open the configured attention UI (native edit diff, Neovim popup, or raw terminal modal)
 ---@param sess SuperHarnessSession
 ---@return boolean
 function M._open_attention_ui(sess)
+  if M._try_open_edit_diff(sess) then
+    return true
+  end
   local ncfg = config.options.notifications or {}
   local style = ncfg.attention_style or "neovim"
   if style == "neovim" then
@@ -247,8 +300,17 @@ function M._check_rendered_screen(sess)
       sess.state = "awaiting_input"
       emit("SuperHarnessState", { id = sess.id, adapter = sess.adapter.name, state = "awaiting_input" })
       if not (parsed and parsed.sig and sess._last_prompt_sig == parsed.sig) then
-        local msg = string.format("%s %s is waiting for your attention/input", sess.adapter.icon or "󰚩", sess.id)
-        M._notify_session(sess, "attention", "SuperHarness: Attention Needed", msg, vim.log.levels.WARN)
+        local ed_cfg = (config.options.review and config.options.review.edit_diff) or {}
+        local opened_diff = false
+        if ed_cfg.enabled ~= false and ed_cfg.auto_open ~= false then
+          if not window.is_buf_visible(sess) or ed_cfg.auto_open_when_visible ~= false then
+            opened_diff = M._try_open_edit_diff(sess, parsed, M._get_rendered_tail(sess, 64))
+          end
+        end
+        if not opened_diff then
+          local msg = string.format("%s %s is waiting for your attention/input", sess.adapter.icon or "󰚩", sess.id)
+          M._notify_session(sess, "attention", "SuperHarness: Attention Needed", msg, vim.log.levels.WARN)
+        end
       end
     end
   elseif sess.state == "awaiting_input" then
@@ -258,6 +320,13 @@ function M._check_rendered_screen(sess)
     local ok_ap, approval = pcall(require, "super_harness.ui.approval")
     if ok_ap and approval.is_open() and approval._sess == sess then
       approval.close()
+    end
+    local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+    if ok_ed and edit_diff.is_open() then
+      local act = edit_diff.get_active()
+      if act and act.mode == "tui_approval" and act.sess == sess then
+        edit_diff.close({ silent = true })
+      end
     end
     emit("SuperHarnessState", { id = sess.id, adapter = sess.adapter.name, state = sess.state })
   else
@@ -417,7 +486,11 @@ function M.spawn(adapter, opts)
   vim.b[bufnr].super_harness_buf = true
   vim.b[bufnr].super_harness_id = id
 
-  local title = string.format("%s %s (%s)", adapter.icon or "󰚩", adapter.label, id)
+  if not state.get_ref_file({ include_disabled = true }) then
+    sync.capture_ref_file(nil, { preserve_disabled = true })
+  end
+  local badge = window.get_ref_badge_text()
+  local title = string.format("%s %s (%s)%s", adapter.icon or "󰚩", adapter.label, id, badge and ("  " .. badge) or "")
   local winid = window.open(bufnr, layout, title, { drawer_position = drawer_position })
 
   local cmd = adapters.build_cmd(adapter, opts)
@@ -496,6 +569,12 @@ function M.spawn(adapter, opts)
   sess.state = "idle"
   state.add(sess)
   window.attach_term_keymaps(sess)
+  window.update_chrome(sess)
+  vim.schedule(function()
+    if window.is_visible(sess) then
+      window.update_chrome(sess)
+    end
+  end)
   sync.watch_project(cwd)
   emit("SuperHarnessStarted", { id = id, adapter = adapter.name, cwd = cwd })
 

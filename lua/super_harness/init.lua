@@ -16,6 +16,7 @@ local cheatsheet = require("super_harness.ui.cheatsheet")
 local hud = require("super_harness.ui.hud")
 local transcript = require("super_harness.ui.transcript")
 local approval = require("super_harness.ui.approval")
+local edit_diff = require("super_harness.ui.edit_diff")
 local changes_sidebar = require("super_harness.ui.changes_sidebar")
 local statusline = require("super_harness.ui.statusline")
 local worktree = require("super_harness.worktree")
@@ -66,6 +67,7 @@ function M.reload(opts)
       order = state.order,
       active_id = state.active_id,
       last_code_win = state.last_code_win,
+      ref_file = state.ref_file,
       counters = state._counters,
     }
   else
@@ -76,6 +78,7 @@ function M.reload(opts)
   pcall(hud.close)
   pcall(transcript.close)
   pcall(approval.close)
+  pcall(edit_diff.close)
   pcall(changes_sidebar.close)
   pcall(input.close, { keep_draft = false })
   pcall(inline_prompt.clear_all)
@@ -109,6 +112,7 @@ function M.reload(opts)
     fresh.state.order = saved_state.order or {}
     fresh.state.active_id = saved_state.active_id
     fresh.state.last_code_win = saved_state.last_code_win
+    fresh.state.ref_file = saved_state.ref_file
     fresh.state._counters = saved_state.counters or {}
     local fresh_win = require("super_harness.ui.window")
     for _, s in pairs(fresh.state.sessions) do
@@ -119,6 +123,7 @@ function M.reload(opts)
         pcall(fresh.sync.watch_project, s.cwd)
       end
     end
+    pcall(fresh_win.refresh_all_chrome)
   end
 
   -- Re-register :SuperHarness commands so new subcommands/completions take effect immediately
@@ -351,6 +356,50 @@ function M.compose(opts)
   input.open(opts)
 end
 
+function M.get_ref_file(opts)
+  return state.get_ref_file(opts)
+end
+
+function M.set_ref_file(bufnr_or_path)
+  if type(bufnr_or_path) == "string" and bufnr_or_path ~= "" then
+    local git = require("super_harness.context.git")
+    local path = vim.fn.fnamemodify(bufnr_or_path, ":p")
+    local rel = git.rel_path(path)
+    local ref = state.set_ref_file({
+      path = path,
+      rel_path = rel,
+      filename = vim.fn.fnamemodify(path, ":t"),
+      enabled = true,
+    })
+    local ok_w, win_ui = pcall(require, "super_harness.ui.window")
+    if ok_w and win_ui.refresh_all_chrome then
+      pcall(win_ui.refresh_all_chrome)
+    end
+    return ref
+  end
+  return sync.capture_ref_file(type(bufnr_or_path) == "number" and bufnr_or_path or nil, { enabled = true })
+end
+
+function M.toggle_ref_file()
+  return sync.toggle_ref_file()
+end
+
+function M.clear_ref_file()
+  sync.clear_ref_file()
+end
+
+function M.insert_ref_file(id)
+  local ref = state.get_ref_file({ include_disabled = true }) or sync.capture_ref_file()
+  if not ref or not ref.rel_path or ref.rel_path == "" then
+    log.info("No originating file reference tracked.")
+    return false, "No reference file"
+  end
+  local sess = id and state.get(id) or state.get_active()
+  local adapter = (sess and sess.adapter) or adapters.resolve_default()
+  local formatted = adapters.format_file_ref(adapter, ref.rel_path)
+  return backends.send(formatted, { id = sess and sess.id or id, focus = false, submit = false })
+end
+
 function M.toggle_prompt_mode(enabled)
   if enabled == nil then
     config.options.ui.nvim_prompt = not config.options.ui.nvim_prompt
@@ -538,6 +587,156 @@ end
 
 function M.approval(opts)
   return approval.open(nil, opts)
+end
+
+local function find_awaiting_session()
+  local active = state.get_active()
+  if active and active.state == "awaiting_input" then
+    return active
+  end
+  for _, s in ipairs(state.list()) do
+    if s.state == "awaiting_input" then
+      return s
+    end
+  end
+  return nil
+end
+
+local function dispatch_awaiting_session(decision)
+  local sess = find_awaiting_session()
+  if not sess then
+    return false
+  end
+  local ok_term, nvim_term = pcall(require, "super_harness.backends.nvim_term")
+  if not ok_term or not nvim_term._get_rendered_tail then
+    return false
+  end
+  local tail = nvim_term._get_rendered_tail(sess, 64)
+  local prompt = approval.parse_prompt(tail)
+  if not prompt or not prompt.is_interactive then
+    return false
+  end
+  local cls = edit_diff.classify_options(prompt)
+  local idx = decision == "accept" and (cls.accept_idx or 1) or cls.deny_idx
+  local fallback = decision == "accept" and "y\r" or "n\r"
+  local action
+  if idx and prompt.options and prompt.options[idx] then
+    if prompt.kind == "confirm" then
+      action = { type = "confirm", idx = idx, send = prompt.options[idx].send or fallback }
+    else
+      action = { type = "select", idx = idx }
+    end
+  else
+    action = { type = "cancel" }
+  end
+  if prompt.sig then
+    sess._last_prompt_sig = prompt.sig
+  end
+  sess.state = "thinking"
+  if sess._last_notify then
+    sess._last_notify["attention"] = nil
+  end
+  local steps = approval.build_keystrokes(prompt, action)
+  approval._send_steps(sess, steps)
+  log.info(string.format("%s pending prompt on %s", decision == "accept" and "Accepted" or "Denied", sess.id))
+  return true
+end
+
+--- Quick-accept the active edit diff, open approval popup, awaiting agent prompt, or current file edits
+---@return boolean
+function M.accept_diff()
+  if edit_diff.is_open() then
+    return edit_diff.accept()
+  end
+  if approval.is_open() then
+    return approval.accept_quick()
+  end
+  if dispatch_awaiting_session("accept") then
+    return true
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  if log.is_code_buffer(buf) then
+    local abs = vim.api.nvim_buf_get_name(buf)
+    if abs ~= "" and #inline.get_hunks(buf) > 0 then
+      local rel = require("super_harness.context.git").rel_path(abs)
+      review.accept_file(rel, false)
+      inline.refresh_buffer(buf)
+      log.info("Accepted agent edits in " .. rel)
+      return true
+    end
+  end
+  log.info("No pending edit diff or approval to accept.")
+  return false
+end
+
+--- Quick-deny the active edit diff, open approval popup, awaiting agent prompt, or revert current file edits
+---@return boolean
+function M.deny_diff()
+  if edit_diff.is_open() then
+    return edit_diff.deny()
+  end
+  if approval.is_open() then
+    return approval.deny_quick()
+  end
+  if dispatch_awaiting_session("deny") then
+    return true
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  if log.is_code_buffer(buf) then
+    local abs = vim.api.nvim_buf_get_name(buf)
+    if abs ~= "" and #inline.get_hunks(buf) > 0 then
+      local rel = require("super_harness.context.git").rel_path(abs)
+      local ok, err = review.revert_file(abs)
+      if ok then
+        inline.refresh_buffer(buf)
+        log.info("Reverted agent edits in " .. rel)
+        return true
+      end
+      log.warn(err or "Revert failed")
+      return false
+    end
+  end
+  log.info("No pending edit diff or approval to deny.")
+  return false
+end
+
+--- Quick-accept and allow all future edits when offered by the active edit diff
+---@return boolean
+function M.accept_diff_always()
+  if edit_diff.is_open() then
+    return edit_diff.accept_always()
+  end
+  return M.accept_diff()
+end
+
+--- Manually open the native side-by-side edit diff for a pending edit approval (or current changed file)
+---@param id? string
+---@return boolean
+function M.open_edit_diff(id)
+  local sess = id and state.get(id) or find_awaiting_session() or state.get_active()
+  if sess and sess.backend == "nvim_term" then
+    local ok_term, nvim_term = pcall(require, "super_harness.backends.nvim_term")
+    if ok_term and nvim_term._get_rendered_tail then
+      local tail = nvim_term._get_rendered_tail(sess, 64)
+      local prompt = approval.parse_prompt(tail)
+      local info = edit_diff.parse_tui_edit(tail, sess.cwd, prompt)
+      if info then
+        return edit_diff.open_from_tui(sess, prompt, info) ~= nil
+      end
+    end
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  local abs = log.is_code_buffer(buf) and vim.api.nvim_buf_get_name(buf) or ""
+  if abs ~= "" then
+    for _, f in ipairs(review.get_changed_files()) do
+      if f.abs_path == abs then
+        diffsplit.open_file_diff(f)
+        return true
+      end
+    end
+  end
+  log.info("No pending file edit diff detected.")
+  return false
 end
 
 function M.statusline()

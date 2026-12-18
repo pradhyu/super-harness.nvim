@@ -1026,6 +1026,56 @@ function M.show_diff(title, orig, mod, opts)
   return ui.show_diff(title, orig, mod, opts)
 end
 
+--- Open an interactive native Neovim side-by-side edit diff for user approval (MCP open_diff)
+---@param file_path string
+---@param new_contents string
+---@param opts? { tab_name?: string, cwd?: string }
+---@return { success: boolean, diff_id?: string, file?: string, error?: string }
+function M.open_diff(file_path, new_contents, opts)
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  if not ok_ed or not edit_diff.open_mcp then
+    return { success = false, error = "super_harness.ui.edit_diff not available" }
+  end
+  local act = edit_diff.open_mcp(file_path, new_contents or "", opts or {})
+  if not act then
+    return { success = false, error = "Failed to open edit diff" }
+  end
+  return {
+    success = true,
+    diff_id = act.id,
+    file = act.file_path,
+    rel_path = act.rel_path,
+  }
+end
+
+--- Poll resolution status of an interactive edit diff opened via open_diff
+---@param diff_id string
+---@return table
+function M.poll_diff(diff_id)
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  if not ok_ed or not edit_diff.poll_result then
+    return { resolved = true, accepted = false, decision = "cancel", error = "edit_diff unavailable" }
+  end
+  return edit_diff.poll_result(diff_id)
+end
+
+--- Close an active interactive edit diff
+---@param diff_id? string
+---@return { success: boolean }
+function M.close_diff(diff_id)
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  if not ok_ed or not edit_diff.close then
+    return { success = false }
+  end
+  if diff_id and diff_id ~= "" then
+    local act = edit_diff.get_active()
+    if not act or act.id ~= diff_id then
+      return { success = false }
+    end
+  end
+  return { success = edit_diff.close({ dismiss = true }) }
+end
+
 --------------------------------------------------------------------------------
 -- 8. General State & Hot-Reload
 --------------------------------------------------------------------------------

@@ -87,6 +87,107 @@ function M.get_code_win()
   return nil
 end
 
+--- Capture the originating code file as the harness reference ([filename])
+---@param bufnr? integer
+---@param opts? { root?: string, enabled?: boolean, preserve_disabled?: boolean }
+---@return table|nil
+function M.capture_ref_file(bufnr, opts)
+  if config.options.context.keep_source_file_ref == false then
+    return nil
+  end
+  opts = opts or {}
+  local buf = bufnr
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or not log.is_code_buffer(buf) or vim.api.nvim_buf_get_name(buf) == "" then
+    buf = nil
+    local cur = vim.api.nvim_get_current_buf()
+    if log.is_code_buffer(cur) and vim.api.nvim_buf_get_name(cur) ~= "" then
+      buf = cur
+    else
+      local code_win = M.get_code_win()
+      if code_win and vim.api.nvim_win_is_valid(code_win) then
+        local wb = vim.api.nvim_win_get_buf(code_win)
+        if log.is_code_buffer(wb) and vim.api.nvim_buf_get_name(wb) ~= "" then
+          buf = wb
+        end
+      end
+      if not buf then
+        for _, b in ipairs(vim.api.nvim_list_bufs()) do
+          if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted and log.is_code_buffer(b) then
+            if vim.api.nvim_buf_get_name(b) ~= "" then
+              buf = b
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or not log.is_code_buffer(buf) then
+    return nil
+  end
+  local path = vim.api.nvim_buf_get_name(buf)
+  if not path or path == "" then
+    return nil
+  end
+  local existing = state.get_ref_file({ include_disabled = true })
+  local rel_path = git.rel_path(path, opts.root)
+  local filename = vim.fn.fnamemodify(path, ":t")
+  if filename == "" then
+    filename = rel_path
+  end
+  local enabled = opts.enabled
+  if enabled == nil then
+    if opts.preserve_disabled and existing and existing.path == path then
+      enabled = existing.enabled
+    else
+      enabled = true
+    end
+  end
+  local changed = not existing
+    or existing.path ~= path
+    or existing.rel_path ~= rel_path
+    or existing.bufnr ~= buf
+    or existing.enabled ~= enabled
+  local ref = state.set_ref_file({
+    bufnr = buf,
+    path = path,
+    rel_path = rel_path,
+    filename = filename,
+    enabled = enabled,
+  })
+  if changed then
+    local ok_w, win_ui = pcall(require, "super_harness.ui.window")
+    if ok_w and win_ui.refresh_all_chrome then
+      pcall(win_ui.refresh_all_chrome)
+    end
+  end
+  return ref
+end
+
+--- Toggle the originating source file reference on/off (or capture from last code window if cleared)
+---@return table|nil
+function M.toggle_ref_file()
+  local ref = state.get_ref_file({ include_disabled = true })
+  if ref then
+    ref = state.toggle_ref_file()
+    local ok_w, win_ui = pcall(require, "super_harness.ui.window")
+    if ok_w and win_ui.refresh_all_chrome then
+      pcall(win_ui.refresh_all_chrome)
+    end
+    return ref
+  end
+  return M.capture_ref_file(nil, { enabled = true })
+end
+
+--- Clear the originating source file reference and refresh harness window chrome
+function M.clear_ref_file()
+  state.clear_ref_file()
+  local ok_w, win_ui = pcall(require, "super_harness.ui.window")
+  if ok_w and win_ui.refresh_all_chrome then
+    pcall(win_ui.refresh_all_chrome)
+  end
+end
+
 --- Open a file at line/col inside the user's code window (RPC-safe)
 ---@param path string
 ---@param line? integer
@@ -369,12 +470,20 @@ function M.setup()
       local buf = vim.api.nvim_win_get_buf(win)
       if log.is_code_buffer(buf) then
         state.last_code_win = win
+        M.capture_ref_file(buf, { preserve_disabled = true })
       elseif vim.b[buf].super_harness_buf and vim.b[buf].super_harness_id then
+        local sess_id = vim.b[buf].super_harness_id
+        vim.schedule(function()
+          local ok_w, win_ui = pcall(require, "super_harness.ui.window")
+          local s = state.get(sess_id)
+          if ok_w and s and win_ui.update_chrome then
+            pcall(win_ui.update_chrome, s)
+          end
+        end)
         if config.options.context.auto_send_selection_on_focus ~= false then
           local timeout = config.options.context.auto_send_selection_timeout_ms or 5000
           local sel = state.consume_pending_selection(timeout)
           if sel then
-            local sess_id = vim.b[buf].super_harness_id
             vim.schedule(function()
               local ok_sh, sh = pcall(require, "super_harness")
               if ok_sh and sh.send_context then
@@ -529,6 +638,14 @@ function M.setup()
       watcher.stop_all()
     end,
   })
+
+  -- Capture any already-open code file immediately (critical when lazy-loaded or reloaded)
+  local init_win = vim.api.nvim_get_current_win()
+  local init_buf = vim.api.nvim_win_get_buf(init_win)
+  if log.is_code_buffer(init_buf) then
+    state.last_code_win = init_win
+  end
+  M.capture_ref_file(nil, { preserve_disabled = true })
 end
 
 return M

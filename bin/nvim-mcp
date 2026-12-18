@@ -213,6 +213,30 @@ local TOOLS = {
       },
     },
   },
+  {
+    name = "neovim_open_diff",
+    description = "Open an interactive native Neovim side-by-side diff comparing the current file against proposed new_contents, and wait for the user to Accept (<leader>aY / :DiffAccept) or Deny (<leader>aN / :DiffDeny). Returns accepted status and final (possibly user-edited) contents.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        file = { type = "string", description = "Path to the file being edited" },
+        new_contents = { type = "string", description = "Full proposed file contents" },
+        tab_name = { type = "string", description = "Optional display title for the proposed diff pane" },
+        timeout_ms = { type = "integer", description = "Optional wait timeout in milliseconds (default 300000)" },
+      },
+      required = { "file", "new_contents" },
+    },
+  },
+  {
+    name = "neovim_close_diff",
+    description = "Close an active interactive diff view in Neovim.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        diff_id = { type = "string", description = "Optional diff_id returned by neovim_open_diff" },
+      },
+    },
+  },
 }
 
 local function dispatch_tool(name, args)
@@ -245,6 +269,38 @@ local function dispatch_tool(name, args)
     return call_nvim_api("lsp_hover", { args })
   elseif name == "neovim_lsp_symbols" then
     return call_nvim_api("lsp_symbols", { args })
+  elseif name == "neovim_open_diff" then
+    if not args.file or args.file == "" then
+      return nil, "Missing required argument: file"
+    end
+    local opened, oerr = call_nvim_api("open_diff", {
+      args.file,
+      args.new_contents or "",
+      { tab_name = args.tab_name },
+    })
+    if not opened or opened.success == false then
+      return nil, oerr or (opened and opened.error) or "Failed to open diff in Neovim"
+    end
+    local diff_id = opened.diff_id
+    local timeout_ms = tonumber(args.timeout_ms) or 300000
+    local start_ms = (uv and uv.now and uv.now()) or (os.time() * 1000)
+    while true do
+      local polled, perr = call_nvim_api("poll_diff", { diff_id })
+      if perr then
+        return nil, perr
+      end
+      if type(polled) == "table" and polled.resolved then
+        return polled, nil
+      end
+      local elapsed = ((uv and uv.now and uv.now()) or (os.time() * 1000)) - start_ms
+      if elapsed >= timeout_ms then
+        call_nvim_api("close_diff", { diff_id })
+        return { resolved = true, accepted = false, decision = "timeout", file = opened.file }, nil
+      end
+      vim.wait(150)
+    end
+  elseif name == "neovim_close_diff" then
+    return call_nvim_api("close_diff", { args.diff_id })
   end
   return nil, "Unknown tool: " .. tostring(name)
 end

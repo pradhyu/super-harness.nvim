@@ -9,6 +9,7 @@ M._buf = nil
 M._win = nil
 M._sess = nil
 M._prompt = nil
+M._edit_info = nil
 M._cursor = 1
 M._checked = {}
 M._option_lines = {} -- option index -> 1-based buffer line
@@ -611,6 +612,7 @@ function M.close()
   M._buf = nil
   M._sess = nil
   M._prompt = nil
+  M._edit_info = nil
   M._option_lines = {}
   M._line_to_option = {}
 end
@@ -706,13 +708,14 @@ function M.render()
   table.insert(lines, "  " .. string.rep("─", inner_w))
   table.insert(hl_spans, { #lines - 1, 0, -1, "SuperHarnessApprovalSep" })
 
+  local diff_hint = M._edit_info and "d Diff │ " or ""
   local footer
   if prompt.kind == "multi_select" then
-    footer = "  j/k/↑↓ Move │ <Space>/1-9 Toggle │ <CR> Submit │ i Custom │ t Terminal │ <Esc> Cancel │ q Hide"
+    footer = "  " .. diff_hint .. "j/k/↑↓ Move │ <Space>/1-9 Toggle │ <CR> Submit │ i Custom │ t Terminal │ <Esc> Cancel │ q Hide"
   elseif prompt.kind == "confirm" then
-    footer = "  y/1 Approve │ n/2 Deny │ j/k/↑↓ Move │ <CR> Select │ i Custom │ t Terminal │ <Esc> Cancel"
+    footer = "  " .. diff_hint .. "y/1 Approve │ n/2 Deny │ j/k/↑↓ Move │ <CR> Select │ i Custom │ t Terminal │ <Esc> Cancel"
   else
-    footer = "  j/k/↑↓ Move │ <CR>/1-9 Select │ i Custom │ t Terminal │ <Esc> Cancel │ q Hide"
+    footer = "  " .. diff_hint .. "j/k/↑↓ Move │ <CR>/1-9 Select │ i Custom │ t Terminal │ <Esc> Cancel │ q Hide"
   end
   table.insert(lines, footer)
   table.insert(hl_spans, { #lines - 1, 0, -1, "SuperHarnessApprovalHint" })
@@ -842,6 +845,30 @@ function M.cancel()
   finish_and_dispatch({ type = "cancel" })
 end
 
+--- Quick-approve the currently open approval popup (used by global <leader>aY)
+function M.accept_quick()
+  if not M.is_open() or not M._prompt then
+    return false
+  end
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  local cls = (ok_ed and edit_diff.classify_options) and edit_diff.classify_options(M._prompt) or { accept_idx = 1 }
+  return M.confirm_current(cls.accept_idx or 1)
+end
+
+--- Quick-deny the currently open approval popup (used by global <leader>aN)
+function M.deny_quick()
+  if not M.is_open() or not M._prompt then
+    return false
+  end
+  local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+  local cls = (ok_ed and edit_diff.classify_options) and edit_diff.classify_options(M._prompt) or {}
+  if cls.deny_idx then
+    return M.confirm_current(cls.deny_idx)
+  end
+  M.cancel()
+  return true
+end
+
 --- Open the Neovim-native floating approval/question popup for a session
 ---@param sess? SuperHarnessSession
 ---@param opts? { text?: string, prompt?: table, auto?: boolean, on_submit?: fun(action:table, steps:table[]) }
@@ -851,15 +878,23 @@ function M.open(sess, opts)
   sess = sess or state.get_active()
 
   local prompt = opts.prompt
+  local raw_text = opts.text
   if not prompt then
-    local text = opts.text
-    if (not text or text == "") and sess then
+    if (not raw_text or raw_text == "") and sess then
       local ok_term, nvim_term = pcall(require, "super_harness.backends.nvim_term")
       if ok_term and nvim_term._get_rendered_tail then
-        text = nvim_term._get_rendered_tail(sess, 28)
+        raw_text = nvim_term._get_rendered_tail(sess, 64)
       end
     end
-    prompt = M.parse_prompt(text or "")
+    prompt = M.parse_prompt(raw_text or "")
+  end
+
+  local edit_info = opts.edit_info
+  if not edit_info and raw_text and raw_text ~= "" then
+    local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+    if ok_ed and edit_diff.parse_tui_edit then
+      edit_info = edit_diff.parse_tui_edit(raw_text, sess and sess.cwd or nil, prompt)
+    end
   end
 
   if opts.auto then
@@ -884,6 +919,7 @@ function M.open(sess, opts)
   M.close()
   M._sess = sess
   M._prompt = prompt
+  M._edit_info = edit_info
   M._on_submit = opts.on_submit
   M._cursor = math.max(1, math.min(prompt.initial_idx or 1, math.max(1, #prompt.options)))
   M._checked = {}
@@ -977,6 +1013,20 @@ function M.open(sess, opts)
       end
     end
   end, "Switch to Raw Harness Terminal")
+
+  if edit_info then
+    map("d", function()
+      local target_sess = M._sess
+      local target_prompt = M._prompt
+      local target_edit = M._edit_info
+      local target_on_submit = M._on_submit
+      M.close()
+      local ok_ed, edit_diff = pcall(require, "super_harness.ui.edit_diff")
+      if ok_ed and edit_diff.open_from_tui then
+        edit_diff.open_from_tui(target_sess, target_prompt, target_edit, { on_submit = target_on_submit })
+      end
+    end, "Open Native Side-by-Side File Diff")
+  end
 
   if prompt.kind == "confirm" then
     map("y", function() M.confirm_current(1) end, "Approve / Yes")

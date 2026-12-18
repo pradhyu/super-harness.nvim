@@ -6,6 +6,8 @@ local context = require("super_harness.context")
 local git = require("super_harness.context.git")
 local backends = require("super_harness.backends")
 local picker = require("super_harness.ui.picker")
+local sync = require("super_harness.sync")
+local window = require("super_harness.ui.window")
 
 local uv = vim.uv or vim.loop
 
@@ -474,6 +476,46 @@ function M.expand_tokens(raw, opts)
   return vim.trim(expanded), extra
 end
 
+--- Prepend the active `[filename]` source file reference (formatted via adapter, e.g. `@path/to/file`)
+--- unless disabled, already present in the prompt, or the prompt is a `/slash` command.
+---@param expanded string
+---@param raw string
+---@param opts? { adapter?: table, ref?: table|nil, attach_ref?: boolean }
+---@return string
+function M.apply_ref_file(expanded, raw, opts)
+  opts = opts or {}
+  if opts.attach_ref == false then
+    return expanded
+  end
+  if config.options.context.keep_source_file_ref == false or config.options.context.auto_attach_ref_in_composer == false then
+    return expanded
+  end
+  local trimmed_raw = vim.trim(raw or "")
+  local trimmed_exp = vim.trim(expanded or "")
+  if trimmed_exp == "" or trimmed_raw:sub(1, 1) == "/" then
+    return expanded
+  end
+  local ref = opts.ref
+  if ref == nil then
+    ref = state.get_ref_file()
+  end
+  if not ref or ref.enabled == false or not ref.rel_path or ref.rel_path == "" then
+    return expanded
+  end
+  local adapter = opts.adapter or adapters.resolve_default()
+  local formatted = adapters.format_file_ref(adapter, ref.rel_path)
+  if trimmed_exp:find(formatted, 1, true) or trimmed_exp:find(ref.rel_path, 1, true) then
+    return expanded
+  end
+  return adapters.format_payload(adapter, trimmed_exp, {
+    {
+      kind = "file",
+      rel_path = ref.rel_path,
+      ref_only = true,
+    },
+  })
+end
+
 function M.get_draft()
   return M._draft
 end
@@ -541,7 +583,22 @@ function M.open(opts)
     end
   end
 
-  local source_buf = opts.bufnr or vim.api.nvim_get_current_buf()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  if opts.bufnr and vim.api.nvim_buf_is_valid(opts.bufnr) and log.is_code_buffer(opts.bufnr) then
+    sync.capture_ref_file(opts.bufnr, { preserve_disabled = true })
+  elseif log.is_code_buffer(cur_buf) then
+    sync.capture_ref_file(cur_buf, { preserve_disabled = true })
+  elseif not state.get_ref_file({ include_disabled = true }) then
+    sync.capture_ref_file(nil, { preserve_disabled = true })
+  end
+
+  local source_buf = opts.bufnr or cur_buf
+  if not log.is_code_buffer(source_buf) then
+    local tracked = state.get_ref_file({ include_disabled = true })
+    if tracked and tracked.bufnr and vim.api.nvim_buf_is_valid(tracked.bufnr) then
+      source_buf = tracked.bufnr
+    end
+  end
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
@@ -598,7 +655,23 @@ function M.open(opts)
   if history_key == nil then
     history_key = "<C-r>"
   end
+  local toggle_ref_key = (config.options.keymaps or {}).toggle_ref
+  if toggle_ref_key == nil then
+    toggle_ref_key = "<M-t>"
+  end
+  local toggle_ref_label = type(toggle_ref_key) == "table" and (toggle_ref_key[1] or "") or tostring(toggle_ref_key or "")
   local hist_hint = (history_key and history_key ~= "") and string.format(" | %s History", history_key) or ""
+  local ref_hint = (toggle_ref_label ~= "" and config.options.context.keep_source_file_ref ~= false)
+      and string.format(" | %s Ref", toggle_ref_label)
+    or ""
+
+  local function composer_title()
+    local badge = (opts.attach_ref ~= false and config.options.context.auto_attach_ref_in_composer ~= false)
+        and window.get_ref_badge_text()
+      or nil
+    local ref_tag = badge and ("  " .. badge) or ""
+    return string.format(" 󰚩 Prompt Composer (Vim) → %s%s%s%s ", target_name, ref_tag, tray_hint, queue_hint)
+  end
 
   local win
   if layout == "bottom" then
@@ -619,9 +692,9 @@ function M.open(opts)
       col = math.floor((cols - width) / 2),
       style = "minimal",
       border = (config.options.ui.float or {}).border or "rounded",
-      title = string.format(" 󰚩 Prompt Composer (Vim) → %s%s%s ", target_name, tray_hint, queue_hint),
+      title = composer_title(),
       title_pos = "center",
-      footer = string.format(" <C-s>/CR Send | %s Queue | %s/:Clear%s | <C-p> Tmpl | @file /cmd ", queue_key, clear_key, hist_hint),
+      footer = string.format(" <C-s>/CR Send | %s Queue | %s/:Clear%s%s | <C-p> Tmpl | @file /cmd ", queue_key, clear_key, hist_hint, ref_hint),
       footer_pos = "center",
     })
   end
@@ -634,6 +707,26 @@ function M.open(opts)
 
   local last_winbar = nil
   local winbar_timer = nil
+  local function update_float_title()
+    if layout == "bottom" or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local ok_cfg, cfg = pcall(vim.api.nvim_win_get_config, win)
+    if ok_cfg and cfg and cfg.relative and cfg.relative ~= "" then
+      pcall(vim.api.nvim_win_set_config, win, {
+        relative = cfg.relative,
+        width = cfg.width,
+        height = cfg.height,
+        row = cfg.row,
+        col = cfg.col,
+        border = cfg.border,
+        title = composer_title(),
+        title_pos = "center",
+        footer = cfg.footer,
+        footer_pos = cfg.footer_pos,
+      })
+    end
+  end
   local function update_winbar()
     if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
       return
@@ -641,8 +734,21 @@ function M.open(opts)
     local text = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     local toks = log.estimate_tokens(text) + (opts.include_tray and context.tray_tokens() or 0)
     local draft_tag = restored_draft and "  |  [Draft restored]" or ""
+    local ref_prefix = ""
+    if opts.attach_ref ~= false and config.options.context.keep_source_file_ref ~= false then
+      local badge, ref = window.get_ref_badge_text({ include_disabled = true })
+      if badge and ref then
+        local safe_badge = badge:gsub("%%", "%%%%")
+        if ref.enabled ~= false and config.options.context.auto_attach_ref_in_composer ~= false then
+          ref_prefix = string.format("%%#SuperHarnessRefBadge# %s %%#Comment# ", safe_badge)
+        else
+          ref_prefix = string.format("%%#SuperHarnessRefBadgeOff# %s %%#Comment# ", safe_badge)
+        end
+      end
+    end
     local bar = string.format(
-      "%%#Comment# ~%s tokens  |  Target: %s%s  |  :Send :Queue :Clear :History :Close",
+      "%s%%#Comment# ~%s tokens  |  Target: %s%s  |  :Send :Queue :Clear :Ref :History :Close",
+      ref_prefix,
       log.format_tokens(toks),
       target_name,
       draft_tag
@@ -771,6 +877,10 @@ function M.open(opts)
       start_line = opts.start_line,
       end_line = opts.end_line,
     })
+    expanded = M.apply_ref_file(expanded, raw, {
+      adapter = target_adapter,
+      attach_ref = opts.attach_ref,
+    })
 
     if is_queue then
       local ok, pos_or_err = backends.enqueue(expanded, { focus = false })
@@ -891,6 +1001,27 @@ function M.open(opts)
     })
   end, map_opts)
 
+  local function toggle_composer_ref()
+    local ref = sync.toggle_ref_file()
+    update_float_title()
+    update_winbar()
+    if ref then
+      log.info(ref.enabled and string.format("Attached reference: [%s]", ref.filename) or string.format("Detached reference: [%s]", ref.filename))
+    else
+      log.info("No originating file reference available.")
+    end
+  end
+
+  if type(toggle_ref_key) == "string" and toggle_ref_key ~= "" then
+    vim.keymap.set({ "n", "i" }, toggle_ref_key, toggle_composer_ref, map_opts)
+  elseif type(toggle_ref_key) == "table" then
+    for _, key in ipairs(toggle_ref_key) do
+      if type(key) == "string" and key ~= "" then
+        vim.keymap.set({ "n", "i" }, key, toggle_composer_ref, map_opts)
+      end
+    end
+  end
+
   local function close_keeping_draft()
     M.close({ keep_draft = true })
   end
@@ -918,6 +1049,17 @@ function M.open(opts)
   vim.api.nvim_buf_create_user_command(buf, "History", function()
     open_history()
   end, { desc = "Search previous prompts and load into Prompt Composer" })
+  vim.api.nvim_buf_create_user_command(buf, "Ref", function()
+    toggle_composer_ref()
+  end, { desc = "Toggle originating [filename] file reference attachment" })
+  vim.api.nvim_buf_create_user_command(buf, "NoRef", function()
+    local ref = state.get_ref_file({ include_disabled = true })
+    if ref and ref.enabled ~= false then
+      sync.toggle_ref_file()
+    end
+    update_float_title()
+    update_winbar()
+  end, { desc = "Detach originating [filename] file reference from this prompt" })
   vim.api.nvim_buf_create_user_command(buf, "Close", function()
     close_keeping_draft()
   end, { desc = "Close Prompt Composer (preserving draft)" })

@@ -110,6 +110,8 @@ M.defaults = {
     accept_hunk = "<leader>ay",
     revert_hunk = "<leader>aU",
     preview_hunk = "<leader>av",
+    accept_diff = "<leader>aY", -- quick-accept pending file edit diff / approval from anywhere
+    deny_diff = "<leader>aN", -- quick-deny pending file edit diff / approval from anywhere
     add_comment = "<leader>ac",
     delete_comment = "<leader>aX",
     dispatch_comments = "<leader>aC",
@@ -119,6 +121,8 @@ M.defaults = {
     kill = "<leader>ax",
     smart_escape = "<M-Esc>",
     quick_edit = "<M-x>", -- quick-open Neovim Prompt Composer from inside a harness terminal (Terminal & Normal mode)
+    insert_ref = "<M-r>", -- insert originating [filename] file ref (@path/to/file) inside a harness terminal
+    toggle_ref = "<M-t>", -- toggle originating [filename] reference on/off in harness terminal & Prompt Composer
   },
 
   -- Context formatting options
@@ -127,6 +131,8 @@ M.defaults = {
     include_line_numbers = true,
     ref_only_for_files = true,
     ref_only_for_selection = true, -- send compact summary (e.g. "[Copied 12 lines from @file.lua:L10-L21]") instead of pasting all lines
+    keep_source_file_ref = true, -- track originating open file as [filename] badge in harness window & Prompt Composer
+    auto_attach_ref_in_composer = true, -- automatically prepend active [filename] reference (@path/to/file) when sending from Prompt Composer
     auto_send_selection_on_focus = true, -- automatically attach recent visual selection when switching to a SuperHarness buffer
     auto_send_selection_timeout_ms = 5000, -- max age (ms) of visual selection to auto-attach on focus
     treesitter_expand = true,
@@ -151,6 +157,12 @@ M.defaults = {
     inline_hunks = true, -- show subtle gutter signs & virtual badge for agent-edited hunks
     inline_comments = true, -- render queued review comments inline as virtual lines & signs
     checkpoints = true, -- capture git shadow-tree checkpoint before each prompt turn for instant rewind
+    edit_diff = {
+      enabled = true, -- native Neovim side-by-side diff for file edits requiring approval (non-auto mode)
+      auto_open = true, -- automatically open side-by-side diff when agent asks for file edit approval
+      auto_open_when_visible = true, -- also open native diff even when the harness pane is visible on the side
+      layout = "tab", -- "tab" | "split"
+    },
   },
 
   -- Session & telemetry behavior

@@ -6,6 +6,164 @@ local sync = require("super_harness.sync")
 local M = {}
 
 local guard_group = vim.api.nvim_create_augroup("SuperHarnessWinfixbufGuard", { clear = true })
+M._hl_ready = false
+
+local function ensure_highlights()
+  if M._hl_ready then
+    return
+  end
+  M._hl_ready = true
+  vim.api.nvim_set_hl(0, "SuperHarnessRefBadge", { link = "DiagnosticInfo", default = true })
+  vim.api.nvim_set_hl(0, "SuperHarnessRefBadgeOff", { link = "Comment", default = true })
+end
+
+local function escape_statusline(s)
+  return tostring(s or ""):gsub("%%", "%%%%")
+end
+
+local function first_key(val, fallback)
+  if type(val) == "table" then
+    return val[1] or fallback
+  end
+  if type(val) == "string" and val ~= "" then
+    return val
+  end
+  return fallback
+end
+
+--- Return formatted `[filename]` badge text and ref record if a source file reference is tracked
+---@param opts? { include_disabled?: boolean }
+---@return string|nil badge, table|nil ref
+function M.get_ref_badge_text(opts)
+  ensure_highlights()
+  if config.options.context.keep_source_file_ref == false then
+    return nil, nil
+  end
+  local ref = state.get_ref_file({ include_disabled = true })
+  if not ref or not ref.filename or ref.filename == "" then
+    return nil, nil
+  end
+  if ref.enabled ~= false then
+    return string.format("[%s]", ref.filename), ref
+  end
+  if opts and opts.include_disabled then
+    return string.format("[%s (off)]", ref.filename), ref
+  end
+  return nil, ref
+end
+
+--- Build harness window title including `[filename]` reference badge when active
+---@param sess SuperHarnessSession
+---@param prefix? string
+---@return string
+function M.build_title(sess, prefix)
+  local base = string.format("%s%s %s (%s)", prefix or "", sess.adapter.icon or "󰚩", sess.adapter.label, sess.id)
+  local badge = M.get_ref_badge_text()
+  if badge then
+    return base .. "  " .. badge
+  end
+  return base
+end
+
+--- Build floating harness window footer showing `[filename]` reference controls
+---@param sess? SuperHarnessSession
+---@return string|nil
+function M.build_footer(sess)
+  local _ = sess
+  local badge, ref = M.get_ref_badge_text({ include_disabled = true })
+  if not badge or not ref then
+    return nil
+  end
+  local km = config.options.keymaps or {}
+  local insert_key = first_key(km.insert_ref, "<M-r>")
+  local toggle_key = first_key(km.toggle_ref, "<M-t>")
+  local quick_edit = first_key(km.quick_edit, "<M-x>")
+  if ref.enabled ~= false then
+    return string.format(" %s  %s insert ref | %s toggle | %s compose | <C-q> hide ", badge, insert_key, toggle_key, quick_edit)
+  end
+  return string.format(" %s  %s enable ref | %s compose | <C-q> hide ", badge, toggle_key, quick_edit)
+end
+
+--- Build winbar string for docked or zoomed harness windows showing `[filename]` reference
+---@param sess? SuperHarnessSession
+---@return string
+function M.build_winbar(sess)
+  local _ = sess
+  ensure_highlights()
+  local badge, ref = M.get_ref_badge_text({ include_disabled = true })
+  if not badge or not ref then
+    return ""
+  end
+  local km = config.options.keymaps or {}
+  local insert_key = first_key(km.insert_ref, "<M-r>")
+  local toggle_key = first_key(km.toggle_ref, "<M-t>")
+  if ref.enabled ~= false then
+    local path_hint = (ref.rel_path and ref.rel_path ~= ref.filename) and (" " .. escape_statusline(ref.rel_path)) or ""
+    return string.format(
+      "%%#SuperHarnessRefBadge# %s %%#Comment#%s  │  %s insert ref  │  %s toggle",
+      escape_statusline(badge),
+      path_hint,
+      escape_statusline(insert_key),
+      escape_statusline(toggle_key)
+    )
+  end
+  return string.format(
+    "%%#SuperHarnessRefBadgeOff# %s  │  %s enable ref",
+    escape_statusline(badge),
+    escape_statusline(toggle_key)
+  )
+end
+
+--- Update a visible session window's title/footer/winbar to reflect the current `[filename]` reference
+---@param sess SuperHarnessSession
+---@param opts? { title_prefix?: string }
+---@return boolean
+function M.update_chrome(sess, opts)
+  if not sess or not M.is_visible(sess) then
+    return false
+  end
+  local winid = sess.winid
+  local ok_cfg, cfg = pcall(vim.api.nvim_win_get_config, winid)
+  local is_float = ok_cfg and cfg and cfg.relative and cfg.relative ~= ""
+  local has_border = is_float and cfg.border ~= nil and cfg.border ~= "none" and cfg.border ~= ""
+  if is_float and not sess.zoomed and has_border then
+    local update_cfg = {
+      relative = cfg.relative,
+      width = cfg.width,
+      height = cfg.height,
+      row = cfg.row,
+      col = cfg.col,
+      border = cfg.border,
+      title = " " .. M.build_title(sess, opts and opts.title_prefix) .. " ",
+      title_pos = "center",
+    }
+    local footer = M.build_footer(sess)
+    if footer then
+      update_cfg.footer = footer
+      update_cfg.footer_pos = "center"
+    else
+      update_cfg.footer = ""
+    end
+    pcall(vim.api.nvim_win_set_config, winid, update_cfg)
+    pcall(function()
+      vim.wo[winid].winbar = ""
+    end)
+  else
+    pcall(function()
+      vim.wo[winid].winbar = M.build_winbar(sess)
+    end)
+  end
+  return true
+end
+
+--- Refresh chrome across all currently visible harness windows
+function M.refresh_all_chrome()
+  for _, s in ipairs(state.list()) do
+    if M.is_visible(s) then
+      M.update_chrome(s)
+    end
+  end
+end
 
 --- Count normal (non-floating) windows in the given tabpage
 ---@param tab? integer
@@ -46,6 +204,26 @@ vim.api.nvim_create_autocmd({ "WinClosed", "WinEnter", "TabEnter" }, {
             vim.wo[sole].winfixbuf = false
           end)
         end
+      end
+    end)
+  end,
+})
+
+-- Keep harness window [filename] chrome intact after TermOpen / plugin winbar autocmds
+vim.api.nvim_create_autocmd({ "TermOpen", "BufWinEnter" }, {
+  group = guard_group,
+  callback = function(ev)
+    if not ev.buf or not vim.api.nvim_buf_is_valid(ev.buf) then
+      return
+    end
+    local sess_id = vim.b[ev.buf].super_harness_id
+    if not sess_id then
+      return
+    end
+    vim.schedule(function()
+      local sess = state.get(sess_id)
+      if sess and M.is_visible(sess) then
+        M.update_chrome(sess)
       end
     end)
   end,
@@ -95,11 +273,20 @@ function M.open(bufnr, layout, title, win_opts)
   end
 
   local winid
+  local float_has_border = false
   if layout == "float" or layout == "floating" then
     local cfg = M.float_config(false)
-    if title and title ~= "" then
-      cfg.title = " " .. title .. " "
-      cfg.title_pos = "center"
+    float_has_border = cfg.border ~= nil and cfg.border ~= "none" and cfg.border ~= ""
+    if float_has_border then
+      if title and title ~= "" then
+        cfg.title = " " .. title .. " "
+        cfg.title_pos = "center"
+      end
+      local footer = (win_opts and win_opts.footer) or M.build_footer()
+      if footer and footer ~= "" then
+        cfg.footer = footer
+        cfg.footer_pos = "center"
+      end
     end
     winid = vim.api.nvim_open_win(bufnr, true, cfg)
     if config.options.ui.winblend and config.options.ui.winblend > 0 then
@@ -132,6 +319,11 @@ function M.open(bufnr, layout, title, win_opts)
   vim.wo[winid].number = false
   vim.wo[winid].relativenumber = false
   vim.wo[winid].signcolumn = "no"
+  if (layout ~= "float" and layout ~= "floating") or not float_has_border then
+    pcall(function()
+      vim.wo[winid].winbar = (win_opts and win_opts.winbar) or M.build_winbar()
+    end)
+  end
   -- Only lock winfixbuf when another normal window exists; locking a sole full-screen window traps the user (E1513)
   if layout ~= "tab" and count_normal_wins(vim.api.nvim_win_get_tabpage(winid)) > 1 then
     pcall(function()
@@ -238,10 +430,18 @@ function M.zoom(sess)
     sess.zoomed = not sess.zoomed
     local cfg = M.float_config(sess.zoomed)
     if not sess.zoomed then
-      cfg.title = string.format(" %s %s (%s) ", sess.adapter.icon or "󰚩", sess.adapter.label, sess.id)
+      cfg.title = " " .. M.build_title(sess) .. " "
       cfg.title_pos = "center"
+      local footer = M.build_footer(sess)
+      if footer then
+        cfg.footer = footer
+        cfg.footer_pos = "center"
+      end
     end
     pcall(vim.api.nvim_win_set_config, sess.winid, cfg)
+    pcall(function()
+      vim.wo[sess.winid].winbar = sess.zoomed and M.build_winbar(sess) or ""
+    end)
     return true
   end
 
@@ -513,6 +713,54 @@ function M.attach_term_keymaps(sess)
       pcall(vim.api.nvim_chan_send, sess.job_id, "\21")
     end
   end, vim.tbl_extend("force", opts, { desc = "SuperHarness: Clear current terminal prompt line (Ctrl-U)" }))
+
+  -- Insert or toggle the tracked originating file reference ([filename] -> adapter @path/to/file)
+  local function insert_ref_to_term()
+    local ref = state.get_ref_file({ include_disabled = true }) or sync.capture_ref_file()
+    if not ref or not ref.rel_path or ref.rel_path == "" then
+      log.info("No originating file reference tracked.")
+      return
+    end
+    local ok_ad, adapters_mod = pcall(require, "super_harness.adapters")
+    local ok_b, backends_mod = pcall(require, "super_harness.backends")
+    if ok_ad and ok_b and adapters_mod.format_file_ref and backends_mod.send then
+      local formatted = adapters_mod.format_file_ref(sess.adapter, ref.rel_path)
+      backends_mod.send(formatted, { id = sess.id, focus = false, submit = false })
+    end
+  end
+
+  local function toggle_ref_file()
+    local ref = sync.toggle_ref_file()
+    if ref then
+      log.info(ref.enabled and string.format("Reference file enabled: [%s]", ref.filename) or string.format("Reference file disabled: [%s]", ref.filename))
+    else
+      log.info("No originating file reference available.")
+    end
+  end
+
+  local function bind_multi(key_spec, fn, desc)
+    if type(key_spec) == "string" and key_spec ~= "" then
+      vim.keymap.set({ "n", "t" }, key_spec, fn, vim.tbl_extend("force", opts, { desc = desc }))
+    elseif type(key_spec) == "table" then
+      for _, key in ipairs(key_spec) do
+        if type(key) == "string" and key ~= "" then
+          vim.keymap.set({ "n", "t" }, key, fn, vim.tbl_extend("force", opts, { desc = desc }))
+        end
+      end
+    end
+  end
+
+  local insert_ref_key = (config.options.keymaps or {}).insert_ref
+  if insert_ref_key == nil then
+    insert_ref_key = "<M-r>"
+  end
+  bind_multi(insert_ref_key, insert_ref_to_term, "SuperHarness: Insert [filename] file reference")
+
+  local toggle_ref_key = (config.options.keymaps or {}).toggle_ref
+  if toggle_ref_key == nil then
+    toggle_ref_key = "<M-t>"
+  end
+  bind_multi(toggle_ref_key, toggle_ref_file, "SuperHarness: Toggle [filename] file reference")
 
   local function open_under_cursor()
     local cur = vim.api.nvim_win_get_cursor(0)
