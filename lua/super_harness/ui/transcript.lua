@@ -802,6 +802,7 @@ function M.open(opts)
   end
 
   map("q", M.close, "Close Q&A Transcript")
+  map("?", function() require("super_harness.ui.cheatsheet").open() end, "Open Help Cheatsheet")
   map("<Esc>", M.close, "Close Q&A Transcript")
   map("<CR>", function() M.set_collapsed(nil, nil) end, "Toggle Collapse Turn")
   map("<Tab>", function() M.set_collapsed(nil, nil) end, "Toggle Collapse Turn")

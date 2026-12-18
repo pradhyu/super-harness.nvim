@@ -150,6 +150,11 @@ local cs_win = cheatsheet.open()
 assert_true(cs_win ~= nil and vim.api.nvim_win_is_valid(cs_win), "Interactive Help & Command Palette opened")
 local cs_text = table.concat(vim.api.nvim_buf_get_lines(cheatsheet._buf, 0, -1, false), "\n")
 assert_true(cs_text:find("Inline Ask & Edit", 1, true) ~= nil and cs_text:find("@img", 1, true) ~= nil, "cheatsheet renders keymaps & @-tokens")
+local cs_marks = vim.api.nvim_buf_get_extmarks(cheatsheet._buf, cheatsheet._ns, 0, -1, { details = true })
+assert_true(#cs_marks >= 30, "cheatsheet applies rich colorful extmark highlights")
+local title_hl = vim.api.nvim_get_hl(0, { name = "SuperHarnessHelpTitle", link = false })
+local key_hl = vim.api.nvim_get_hl(0, { name = "SuperHarnessHelpKey", link = false })
+assert_true(title_hl.fg ~= nil and key_hl.fg ~= nil, "SuperHarnessHelp highlight groups define vivid foreground colors")
 cheatsheet.close()
 
 -- =============================================================================

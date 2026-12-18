@@ -276,7 +276,7 @@ function M.open()
   table.insert(lines, bot_rule)
   table.insert(hl_ops, { kind = "rule", row0 = #lines - 1, line_len = #bot_rule })
 
-  local footer_line = "  <CR> Execute Selected Action  │  j/k Navigate  │  q / <Esc> Close"
+  local footer_line = "  <CR> Execute Selected Action  │  j/k Navigate  │  q / ? / <Esc> Close"
   table.insert(lines, footer_line)
   table.insert(hl_ops, { kind = "footer", row0 = #lines - 1, line = footer_line })
 
@@ -321,11 +321,12 @@ function M.open()
       end
     elseif op.kind == "footer" then
       add_hl(buf, op.row0, 2, #op.line, "SuperHarnessHelpFooterText")
-      for _, key_pat in ipairs({ "<CR>", "j/k", " q ", "<Esc>" }) do
+      for _, key_pat in ipairs({ "<CR>", "j/k", " q ", " ? ", "<Esc>" }) do
         local s, e = op.line:find(key_pat, 1, true)
         if s then
-          local cs = key_pat == " q " and s or (s - 1)
-          local ce = key_pat == " q " and (e - 1) or e
+          local trim = (key_pat == " q " or key_pat == " ? ")
+          local cs = trim and s or (s - 1)
+          local ce = trim and (e - 1) or e
           add_hl(buf, op.row0, cs, ce, "SuperHarnessHelpFooterKey")
         end
       end
@@ -368,6 +369,7 @@ function M.open()
 
   local mopts = { buffer = buf, silent = true, nowait = true }
   vim.keymap.set("n", "q", M.close, mopts)
+  vim.keymap.set("n", "?", M.close, mopts)
   vim.keymap.set("n", "<Esc>", M.close, mopts)
   vim.keymap.set("n", "<CR>", function()
     local row = vim.api.nvim_win_get_cursor(M._win)[1]
@@ -379,6 +381,14 @@ function M.open()
   end, mopts)
 
   return M._win
+end
+
+function M.toggle()
+  if M._win and vim.api.nvim_win_is_valid(M._win) then
+    M.close()
+    return nil
+  end
+  return M.open()
 end
 
 return M

@@ -517,6 +517,10 @@ function M.open(opts)
     M.render()
   end, map_opts)
 
+  vim.keymap.set("n", "?", function()
+    require("super_harness.ui.cheatsheet").open()
+  end, map_opts)
+
   vim.keymap.set("n", "s", function()
     local ok_sh, sh = pcall(require, "super_harness")
     if ok_sh and sh.send_context then

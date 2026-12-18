@@ -257,6 +257,9 @@ function M.open(tab)
       end
     end
   end, opts)
+  vim.keymap.set("n", "?", function()
+    require("super_harness.ui.cheatsheet").open()
+  end, opts)
 end
 
 return M
